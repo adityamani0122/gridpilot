@@ -1,0 +1,230 @@
+{
+  "network": "gridpilot-pro",
+  "version": "1.0.0",
+  "name": "GridPilot Pro",
+  "description": "100% browser-native, zero-upload Agentic Data & Reconciliation Workbench powered by local DuckDB-WASM and typed UI mutation ops.",
+  "entry_point": "orchestrator",
+  "privacy": {
+    "mode": "zero-upload-local",
+    "raw_rows_sent_to_cloud": 0,
+    "execution_engine": "duckdb-wasm",
+    "credential_storage": "sessionStorage"
+  },
+  "interfaces": {
+    "webmcp": true,
+    "deeplink": "/#task={tool}&payload={b64}",
+    "postMessage": true
+  },
+  "agents": {
+    "profiler": {
+      "name": "Schema & PII Profiler",
+      "role": "Inspects local tables, computes zero-leakage column statistics, and scrubs sensitive PII in-browser.",
+      "instructions": "Profile local DuckDB tables using metadata summaries only. Identify null ratios, schema anomalies, and PII columns (email, phone, SSN, payment IDs) and apply deterministic local masking before downstream analysis.",
+      "tools": ["profile_data", "scrub_pii"]
+    },
+    "sql_architect": {
+      "name": "Self-Healing SQL Architect",
+      "role": "Authors and repairs local DuckDB SQL transformations for table cleaning and multi-file reconciliation.",
+      "instructions": "Generate ANSI/DuckDB SQL for deduplication, type normalization, and multi-table key/fuzzy reconciliation. Never request raw rows; rely strictly on column profiles and repair SQL automatically on engine errors.",
+      "tools": ["clean_table", "reconcile_files"]
+    },
+    "auditor": {
+      "name": "Anomaly & Reconciliation Auditor",
+      "role": "Flags statistical outliers, duplicate payouts, and ledger-to-bank variances with row-level highlights.",
+      "instructions": "Evaluate reconciled tables for settlement variances, duplicate transactions, and statistical outliers (z-score / IQR). Emit color-coded highlightRows UI operations with concise, auditable explanations.",
+      "tools": ["detect_anomalies", "reconcile_files"]
+    },
+    "visualizer": {
+      "name": "Chart & Recipe Visualizer",
+      "role": "Builds visual variance summaries and exports reproducible SQL/JSON audit recipes.",
+      "instructions": "Summarize audit findings into chart-ready aggregations and package every applied transformation into a deterministic, portable SQL + JSON recipe.",
+      "tools": ["export_recipe"]
+    }
+  },
+  "tools": [
+    {
+      "name": "profile_data",
+      "agent": "profiler",
+      "description": "Profile a local table's schema, null percentages, distinct counts, and potential PII columns without sending raw rows to any remote server.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tableName": {
+            "type": "string",
+            "description": "Name of the local table to profile."
+          },
+          "detectPii": {
+            "type": "boolean",
+            "description": "Whether to run local regex PII classification on string columns.",
+            "default": true
+          }
+        },
+        "required": ["tableName"]
+      },
+      "ui_effects": {
+        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "targetTab": "grid"
+      }
+    },
+    {
+      "name": "scrub_pii",
+      "agent": "profiler",
+      "description": "Mask or redact detected PII fields (emails, phones, SSNs, card numbers) locally in the browser engine.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tableName": {
+            "type": "string",
+            "description": "Target local table."
+          },
+          "columns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "List of column names to mask locally."
+          },
+          "strategy": {
+            "type": "string",
+            "enum": ["mask", "hash", "redact"],
+            "default": "mask"
+          }
+        },
+        "required": ["tableName", "columns"]
+      },
+      "ui_effects": {
+        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "targetTab": "grid"
+      }
+    },
+    {
+      "name": "clean_table",
+      "agent": "sql_architect",
+      "description": "Clean and normalize a local table (trim whitespace, standardize currency/dates, remove exact duplicates) using local DuckDB SQL.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tableName": {
+            "type": "string",
+            "description": "Name of the local table to clean."
+          },
+          "operations": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["trim_strings", "normalize_currency", "parse_dates", "deduplicate"]
+            },
+            "description": "Ordered list of deterministic cleaning transforms."
+          }
+        },
+        "required": ["tableName"]
+      },
+      "ui_effects": {
+        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "targetTab": "grid"
+      }
+    },
+    {
+      "name": "reconcile_files",
+      "agent": "sql_architect",
+      "description": "Reconcile two local tables (e.g. bank statement vs. internal ledger) on a join key and tolerance threshold to surface matched and mismatched rows.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "leftTable": {
+            "type": "string",
+            "description": "Primary ledger or source table."
+          },
+          "rightTable": {
+            "type": "string",
+            "description": "Counterparty or settlement table."
+          },
+          "joinKey": {
+            "type": "string",
+            "description": "Column used to match records across tables."
+          },
+          "toleranceUsd": {
+            "type": "number",
+            "description": "Maximum allowed absolute variance before flagging a discrepancy.",
+            "default": 0.01
+          }
+        },
+        "required": ["leftTable", "rightTable", "joinKey"]
+      },
+      "ui_effects": {
+        "ops": ["setActiveTab", "highlightRows", "addAgentLog", "addBannerAlert"],
+        "targetTab": "discrepancies"
+      }
+    },
+    {
+      "name": "detect_anomalies",
+      "agent": "auditor",
+      "description": "Run local statistical anomaly detection (z-score outliers, duplicate payouts, negative reversals) and highlight affected rows.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tableName": {
+            "type": "string",
+            "description": "Table to audit."
+          },
+          "amountColumn": {
+            "type": "string",
+            "description": "Numeric column to analyze for outliers."
+          },
+          "zScoreThreshold": {
+            "type": "number",
+            "description": "Z-score threshold for high-severity flags.",
+            "default": 3.0
+          }
+        },
+        "required": ["tableName", "amountColumn"]
+      },
+      "ui_effects": {
+        "ops": ["setActiveTab", "highlightRows", "addAgentLog", "addBannerAlert"],
+        "targetTab": "grid"
+      }
+    },
+    {
+      "name": "export_recipe",
+      "agent": "visualizer",
+      "description": "Package all executed cleaning, scrubbing, and reconciliation steps into a deterministic, auditable SQL + JSON recipe.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tableName": {
+            "type": "string",
+            "description": "Final table name associated with the recipe."
+          },
+          "format": {
+            "type": "string",
+            "enum": ["json", "sql_recipe", "csv"],
+            "default": "sql_recipe"
+          }
+        },
+        "required": ["tableName"]
+      },
+      "ui_effects": {
+        "ops": ["setActiveTab", "addAgentLog", "addBannerAlert"],
+        "targetTab": "recipe"
+      }
+    }
+  ],
+  "external_networks": [
+    {
+      "id": "fx-ecb-rates",
+      "name": "ECB Daily FX Rule Pack (Placeholder)",
+      "specUrl": "https://rules.example.org/.well-known/agent-network.json",
+      "purpose": "Outbound currency conversion & FX tolerance rules (read-only metadata, zero row upload).",
+      "enabled": false
+    },
+    {
+      "id": "vat-tax-rules",
+      "name": "Regional Tax & VAT Validator (Placeholder)",
+      "specUrl": "https://tax-rules.example.org/.well-known/agent-network.json",
+      "purpose": "Outbound statutory tax-rate lookup pack for invoice reconciliation.",
+      "enabled": false
+    }
+  ],
+  "byok": {
+    "storage": "sessionStorage",
+    "providers": ["openai", "gemini", "groq", "openrouter", "custom"]
+  }
+}
