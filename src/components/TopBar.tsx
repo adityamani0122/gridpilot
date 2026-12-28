@@ -9,14 +9,17 @@ export function TopBar() {
   const isReplaying = useGridStore((s) => s.isReplaying)
   const hasReplayLog = useGridStore((s) => s.hasReplayLog)
   const byokConfig = useGridStore((s) => s.byokConfig)
+  const loadedTables = useGridStore((s) => s.loadedTables)
+  const engineStatus = useGridStore((s) => s.engineStatus)
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
   const setIsSpecOpen = useGridStore((s) => s.setIsSpecOpen)
 
   const byokConnected = isBYOKConfigured(byokConfig)
+  const totalLoadedRows = loadedTables.reduce((sum, t) => sum + t.rowCount, 0)
 
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-black/[0.06] bg-white/80 px-5 backdrop-blur-xl">
-      {/* Left: Minimal Monochrome Mark + Wordmark + Quiet Privacy Indicator */}
+      {/* Left: Minimal Monochrome Mark + Wordmark + Dynamic Privacy Counter */}
       <div className="flex min-w-0 items-center gap-3.5">
         <div className="flex shrink-0 items-center gap-2.5">
           <svg
@@ -51,10 +54,20 @@ export function TopBar() {
 
         <div
           className="hidden items-center gap-2 whitespace-nowrap text-[12.5px] text-[#6E6E73] sm:flex"
-          title="Zero-upload local browser engine: raw table rows stay strictly inside your browser."
+          title="Zero-upload local DuckDB-WASM engine: raw table rows stay strictly inside your browser."
         >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10B981]" />
-          <span>Local Engine • 0 rows sent</span>
+          {engineStatus === 'loading' ? (
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#0071E3]" />
+          ) : (
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10B981]" />
+          )}
+          <span className="tabular-nums">
+            {totalLoadedRows > 0
+              ? `Local Engine • ${totalLoadedRows.toLocaleString()} rows • 0 sent to cloud`
+              : engineStatus === 'loading'
+                ? 'Starting DuckDB-WASM…'
+                : 'Local Engine • 0 rows sent'}
+          </span>
         </div>
       </div>
 

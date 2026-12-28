@@ -1,5 +1,16 @@
 import { create } from 'zustand'
 import {
+  createSnapshot,
+  initDuckDB,
+  listTables,
+  loadFileToTable,
+  queryRows,
+  type ColumnMeta,
+  type DuckDBTableInfo,
+  type EngineStatus,
+  type SnapshotEntry,
+} from '../engine/duckdbClient'
+import {
   clearBYOKConfig,
   loadBYOKConfig,
   saveBYOKConfig,
@@ -72,7 +83,13 @@ export interface A2AListenerStatus {
   registeredTools: number
 }
 
+interface TableSnapshotTrack {
+  entries: SnapshotEntry[]
+  index: number
+}
+
 interface GridStoreState {
+  // Phase 1 core state
   activeTab: WorkspaceTab
   spec: AgentNetworkSpec | null
   specStatus: SpecStatus
@@ -84,6 +101,7 @@ interface GridStoreState {
   agentLogs: AgentLogEntry[]
   banners: BannerAlert[]
   highlightedRows: Record<number, RowHighlight>
+  rowHighlights: Record<number, RowHighlight>
   isRunning: boolean
   isReplaying: boolean
   hasReplayLog: boolean
@@ -91,6 +109,22 @@ interface GridStoreState {
   mockColumns: string[]
   activeTableName: string
 
+  // Phase 2 DuckDB-WASM & Virtualized Grid state
+  engineStatus: EngineStatus
+  engineError: string | null
+  activeSourceMode: 'empty' | 'duckdb' | 'mock'
+  loadedTables: DuckDBTableInfo[]
+  gridColumns: ColumnMeta[]
+  gridRows: Array<Record<string, unknown>>
+  totalRowCount: number
+  lastQueryMs: number | null
+  isLoadingFiles: boolean
+  tableError: string | null
+  snapshotsByTable: Record<string, TableSnapshotTrack>
+  snapshotHistory: SnapshotEntry[]
+  historyIndex: number
+
+  // Phase 1 actions
   setActiveTab: (tab: WorkspaceTab) => void
   setSpec: (spec: AgentNetworkSpec) => void
   setSpecStatus: (status: SpecStatus, error?: string | null) => void
@@ -107,6 +141,16 @@ interface GridStoreState {
   clearLogs: () => void
   resetTransientUI: () => void
   resetWorkspace: () => void
+
+  // Phase 2 DuckDB & Snapshot actions
+  ensureEngineReady: () => Promise<void>
+  ingestFiles: (files: File[]) => Promise<void>
+  loadBundledDemoFiles: () => Promise<void>
+  selectTable: (baseTableName: string) => Promise<void>
+  runTransformSnapshot: (sql: string, label?: string) => Promise<void>
+  undo: () => Promise<void>
+  redo: () => Promise<void>
+  clearTableError: () => void
 }
 
 let idCounter = 0
@@ -115,7 +159,27 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now()}_${idCounter}`
 }
 
-export const useGridStore = create<GridStoreState>((set) => ({
+function nowTime(): string {
+  return new Date().toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+function inferMockColumnType(
+  col: string,
+  rows: Array<Record<string, unknown>>,
+): string {
+  const sample = rows.find((r) => r[col] !== null && r[col] !== undefined)?.[col]
+  if (typeof sample === 'number') {
+    return Number.isInteger(sample) && col === 'row_id' ? 'INTEGER' : 'DOUBLE'
+  }
+  if (typeof sample === 'boolean') return 'BOOLEAN'
+  return 'VARCHAR'
+}
+
+export const useGridStore = create<GridStoreState>((set, get) => ({
   activeTab: 'grid',
   spec: null,
   specStatus: 'idle',
@@ -132,12 +196,27 @@ export const useGridStore = create<GridStoreState>((set) => ({
   agentLogs: [],
   banners: [],
   highlightedRows: {},
+  rowHighlights: {},
   isRunning: false,
   isReplaying: false,
   hasReplayLog: false,
   mockRows: [],
   mockColumns: [],
   activeTableName: '',
+
+  engineStatus: 'idle',
+  engineError: null,
+  activeSourceMode: 'empty',
+  loadedTables: [],
+  gridColumns: [],
+  gridRows: [],
+  totalRowCount: 0,
+  lastQueryMs: null,
+  isLoadingFiles: false,
+  tableError: null,
+  snapshotsByTable: {},
+  snapshotHistory: [],
+  historyIndex: -1,
 
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -208,7 +287,10 @@ export const useGridStore = create<GridStoreState>((set) => ({
               reason: op.reason,
             }
           }
-          return { highlightedRows: nextHighlights }
+          return {
+            highlightedRows: nextHighlights,
+            rowHighlights: nextHighlights,
+          }
         }
 
         case 'addBannerAlert':
@@ -219,21 +301,30 @@ export const useGridStore = create<GridStoreState>((set) => ({
                 id: nextId('banner'),
                 level: op.level,
                 text: op.text,
-                timestamp: new Date().toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  second: '2-digit',
-                }),
+                timestamp: nowTime(),
               },
             ],
           }
 
-        case 'setMockPreviewData':
+        case 'setMockPreviewData': {
+          const cols: ColumnMeta[] = op.columns.map((name) => ({
+            name,
+            type: inferMockColumnType(name, op.rows),
+          }))
           return {
             mockRows: op.rows,
             mockColumns: op.columns,
             activeTableName: op.tableName,
+            activeSourceMode: 'mock',
+            gridColumns: cols,
+            gridRows: op.rows,
+            totalRowCount: op.rows.length,
+            lastQueryMs: null,
+            snapshotHistory: [],
+            historyIndex: -1,
+            tableError: null,
           }
+        }
       }
     }),
 
@@ -245,9 +336,18 @@ export const useGridStore = create<GridStoreState>((set) => ({
       agentLogs: [],
       banners: [],
       highlightedRows: {},
+      rowHighlights: {},
       mockRows: [],
       mockColumns: [],
       activeTableName: '',
+      activeSourceMode: 'empty',
+      gridColumns: [],
+      gridRows: [],
+      totalRowCount: 0,
+      lastQueryMs: null,
+      snapshotHistory: [],
+      historyIndex: -1,
+      tableError: null,
     }),
 
   resetWorkspace: () =>
@@ -256,11 +356,333 @@ export const useGridStore = create<GridStoreState>((set) => ({
       agentLogs: [],
       banners: [],
       highlightedRows: {},
+      rowHighlights: {},
       isRunning: false,
       isReplaying: false,
       hasReplayLog: false,
       mockRows: [],
       mockColumns: [],
       activeTableName: '',
+      activeSourceMode: 'empty',
+      gridColumns: [],
+      gridRows: [],
+      totalRowCount: 0,
+      lastQueryMs: null,
+      snapshotHistory: [],
+      historyIndex: -1,
+      tableError: null,
     }),
+
+  clearTableError: () => set({ tableError: null }),
+
+  ensureEngineReady: async () => {
+    if (get().engineStatus === 'ready') return
+    set({ engineStatus: 'loading', engineError: null })
+    try {
+      await initDuckDB()
+      set({ engineStatus: 'ready', engineError: null })
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to initialize DuckDB-WASM'
+      set({ engineStatus: 'error', engineError: msg, tableError: msg })
+      throw err
+    }
+  },
+
+  ingestFiles: async (files: File[]) => {
+    if (files.length === 0) return
+    set({ isLoadingFiles: true, tableError: null })
+    const startedAt = performance.now()
+
+    try {
+      await get().ensureEngineReady()
+
+      const loadedInfos: DuckDBTableInfo[] = []
+      for (const file of files) {
+        const info = await loadFileToTable(file)
+        loadedInfos.push(info)
+      }
+
+      const allTables = await listTables()
+      const nextSnapshotsByTable: Record<string, TableSnapshotTrack> = {
+        ...get().snapshotsByTable,
+      }
+
+      for (const info of loadedInfos) {
+        const v0: SnapshotEntry = {
+          version: 0,
+          tableName: info.name,
+          baseTable: info.name,
+          label: `Original (${info.sourceFileName ?? info.name})`,
+          timestamp: nowTime(),
+        }
+        nextSnapshotsByTable[info.name] = {
+          entries: [v0],
+          index: 0,
+        }
+      }
+
+      const targetTable = loadedInfos[0].name
+      const queryRes = await queryRows(targetTable)
+      const totalMs = Math.max(
+        queryRes.durationMs,
+        Math.round(performance.now() - startedAt),
+      )
+      const activeTrack = nextSnapshotsByTable[targetTable]
+
+      set((state) => ({
+        loadedTables: allTables,
+        activeTableName: targetTable,
+        activeSourceMode: 'duckdb',
+        activeTab: 'grid',
+        gridColumns: queryRes.columns,
+        gridRows: queryRes.rows,
+        totalRowCount: queryRes.totalRows,
+        lastQueryMs: totalMs,
+        snapshotsByTable: nextSnapshotsByTable,
+        snapshotHistory: activeTrack.entries,
+        historyIndex: activeTrack.index,
+        highlightedRows: {},
+        rowHighlights: {},
+        isLoadingFiles: false,
+        tableError: null,
+        agentLogs: [
+          ...state.agentLogs,
+          {
+            id: nextId('log'),
+            agent: 'system',
+            status: 'success',
+            toolName: 'duckdb_ingest',
+            message: `Loaded ${loadedInfos.map((t) => `${t.name} (${t.rowCount.toLocaleString()} rows)`).join(', ')} into local DuckDB-WASM in ${totalMs} ms. 0 rows left the browser.`,
+            timestamp: nowTime(),
+          },
+        ],
+      }))
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to load file into DuckDB-WASM'
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
+
+  loadBundledDemoFiles: async () => {
+    set({ isLoadingFiles: true, tableError: null })
+    try {
+      const demoSources = [
+        { url: '/demo-data/store_orders.csv', filename: 'store_orders.csv' },
+        { url: '/demo-data/upi_payouts.csv', filename: 'upi_payouts.csv' },
+      ]
+
+      const files: File[] = []
+      for (const src of demoSources) {
+        const res = await fetch(src.url, { cache: 'no-store' })
+        if (!res.ok) {
+          throw new Error(`Could not fetch ${src.filename} (HTTP ${res.status})`)
+        }
+        const blob = await res.blob()
+        files.push(new File([blob], src.filename, { type: 'text/csv' }))
+      }
+
+      await get().ingestFiles(files)
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Failed to load bundled sample files'
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
+
+  selectTable: async (baseTableName: string) => {
+    set({ isLoadingFiles: true, tableError: null })
+    try {
+      const track = get().snapshotsByTable[baseTableName]
+      const activePhysicalTable =
+        track && track.entries[track.index]
+          ? track.entries[track.index].tableName
+          : baseTableName
+
+      const queryRes = await queryRows(activePhysicalTable)
+      const ensuredTrack: TableSnapshotTrack = track ?? {
+        entries: [
+          {
+            version: 0,
+            tableName: baseTableName,
+            baseTable: baseTableName,
+            label: 'Original import',
+            timestamp: nowTime(),
+          },
+        ],
+        index: 0,
+      }
+
+      set((state) => ({
+        activeTableName: baseTableName,
+        activeSourceMode: 'duckdb',
+        gridColumns: queryRes.columns,
+        gridRows: queryRes.rows,
+        totalRowCount: queryRes.totalRows,
+        lastQueryMs: queryRes.durationMs,
+        snapshotsByTable: {
+          ...state.snapshotsByTable,
+          [baseTableName]: ensuredTrack,
+        },
+        snapshotHistory: ensuredTrack.entries,
+        historyIndex: ensuredTrack.index,
+        highlightedRows: {},
+        rowHighlights: {},
+        isLoadingFiles: false,
+        tableError: null,
+      }))
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : `Failed to query table "${baseTableName}"`
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
+
+  runTransformSnapshot: async (sql: string, label?: string) => {
+    const state = get()
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) {
+      set({
+        tableError: 'Load a local DuckDB table first before running SQL transforms.',
+      })
+      return
+    }
+
+    const baseTable = state.activeTableName
+    set({ isLoadingFiles: true, tableError: null })
+
+    try {
+      const trimmedSql = sql.trim()
+      const snapshotLabel =
+        label?.trim() ||
+        (trimmedSql.length > 48 ? `${trimmedSql.slice(0, 48)}…` : trimmedSql)
+
+      const { snapshot, result } = await createSnapshot(
+        baseTable,
+        trimmedSql,
+        snapshotLabel,
+      )
+
+      const existingTrack = state.snapshotsByTable[baseTable] ?? {
+        entries: [
+          {
+            version: 0,
+            tableName: baseTable,
+            baseTable,
+            label: 'Original import',
+            timestamp: nowTime(),
+          },
+        ],
+        index: 0,
+      }
+
+      const trimmedEntries = existingTrack.entries.slice(
+        0,
+        existingTrack.index + 1,
+      )
+      const nextEntries = [...trimmedEntries, snapshot]
+      const nextIndex = nextEntries.length - 1
+
+      set((prev) => ({
+        gridColumns: result.columns,
+        gridRows: result.rows,
+        totalRowCount: result.totalRows,
+        lastQueryMs: result.durationMs,
+        snapshotsByTable: {
+          ...prev.snapshotsByTable,
+          [baseTable]: {
+            entries: nextEntries,
+            index: nextIndex,
+          },
+        },
+        snapshotHistory: nextEntries,
+        historyIndex: nextIndex,
+        highlightedRows: {},
+        rowHighlights: {},
+        isLoadingFiles: false,
+        tableError: null,
+        agentLogs: [
+          ...prev.agentLogs,
+          {
+            id: nextId('log'),
+            agent: 'sql_architect',
+            status: 'success',
+            toolName: `snapshot_v${snapshot.version}`,
+            message: `Created immutable snapshot ${snapshot.tableName} (${result.totalRows.toLocaleString()} rows in ${result.durationMs} ms). Use Undo/Redo anytime.`,
+            timestamp: nowTime(),
+          },
+        ],
+      }))
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'DuckDB SQL execution failed'
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
+
+  undo: async () => {
+    const state = get()
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return
+    const baseTable = state.activeTableName
+    const track = state.snapshotsByTable[baseTable]
+    if (!track || track.index <= 0) return
+
+    const nextIndex = track.index - 1
+    const targetSnap = track.entries[nextIndex]
+    set({ isLoadingFiles: true, tableError: null })
+
+    try {
+      const result = await queryRows(targetSnap.tableName)
+      set((prev) => ({
+        gridColumns: result.columns,
+        gridRows: result.rows,
+        totalRowCount: result.totalRows,
+        lastQueryMs: result.durationMs,
+        snapshotsByTable: {
+          ...prev.snapshotsByTable,
+          [baseTable]: { ...track, index: nextIndex },
+        },
+        snapshotHistory: track.entries,
+        historyIndex: nextIndex,
+        isLoadingFiles: false,
+        tableError: null,
+      }))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Undo snapshot failed'
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
+
+  redo: async () => {
+    const state = get()
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return
+    const baseTable = state.activeTableName
+    const track = state.snapshotsByTable[baseTable]
+    if (!track || track.index >= track.entries.length - 1) return
+
+    const nextIndex = track.index + 1
+    const targetSnap = track.entries[nextIndex]
+    set({ isLoadingFiles: true, tableError: null })
+
+    try {
+      const result = await queryRows(targetSnap.tableName)
+      set((prev) => ({
+        gridColumns: result.columns,
+        gridRows: result.rows,
+        totalRowCount: result.totalRows,
+        lastQueryMs: result.durationMs,
+        snapshotsByTable: {
+          ...prev.snapshotsByTable,
+          [baseTable]: { ...track, index: nextIndex },
+        },
+        snapshotHistory: track.entries,
+        historyIndex: nextIndex,
+        isLoadingFiles: false,
+        tableError: null,
+      }))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Redo snapshot failed'
+      set({ isLoadingFiles: false, tableError: msg })
+    }
+  },
 }))
