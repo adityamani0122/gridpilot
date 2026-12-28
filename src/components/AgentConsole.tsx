@@ -1,67 +1,33 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import {
-  AlertTriangle,
-  ArrowUp,
-  Bot,
-  CheckCircle2,
-  Info,
-  KeyRound,
-  Loader2,
-  Radio,
-  Sparkles,
-  Trash2,
-  Wrench,
-  XCircle,
-} from 'lucide-react'
+import { ArrowUp, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { runSimulatedWorkflow, runUserInstruction } from '../runtime/agentRuntime'
 import { PROVIDER_PRESETS, isBYOKConfigured } from '../runtime/llmAdapter'
 import type { AgentLogStatus, AgentRole } from '../runtime/opBus'
 import { useGridStore } from '../store/useGridStore'
 
-const AGENT_META: Record<AgentRole, { label: string; pillClass: string }> = {
-  orchestrator: {
-    label: 'Orchestrator',
-    pillClass: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-300',
-  },
-  profiler: {
-    label: 'Profiler',
-    pillClass: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300',
-  },
-  sql_architect: {
-    label: 'SQL Architect',
-    pillClass: 'border-sky-500/35 bg-sky-500/12 text-sky-300',
-  },
-  auditor: {
-    label: 'Auditor',
-    pillClass: 'border-rose-500/35 bg-rose-500/12 text-rose-300',
-  },
-  visualizer: {
-    label: 'Visualizer',
-    pillClass: 'border-violet-500/35 bg-violet-500/12 text-violet-300',
-  },
-  a2a: {
-    label: 'Inbound A2A',
-    pillClass: 'border-amber-500/35 bg-amber-500/12 text-amber-300',
-  },
-  system: {
-    label: 'System',
-    pillClass: 'border-slate-700 bg-slate-800/80 text-slate-300',
-  },
+const AGENT_NAMES: Record<AgentRole, string> = {
+  orchestrator: 'Orchestrator',
+  profiler: 'Profiler',
+  sql_architect: 'SQL Architect',
+  auditor: 'Auditor',
+  visualizer: 'Visualizer',
+  a2a: 'Inbound A2A',
+  system: 'System',
 }
 
-function StatusIcon({ status }: { status: AgentLogStatus }) {
+function getStatusDotClass(status: AgentLogStatus): string {
   switch (status) {
     case 'running':
-      return <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+      return 'bg-[#0071E3] animate-pulse'
     case 'success':
-      return <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+      return 'bg-[#10B981]'
     case 'warning':
-      return <AlertTriangle className="h-3.5 w-3.5 text-amber-400" />
+      return 'bg-[#D97706]'
     case 'error':
-      return <XCircle className="h-3.5 w-3.5 text-rose-400" />
+      return 'bg-[#DC2626]'
     case 'info':
-      return <Info className="h-3.5 w-3.5 text-sky-400" />
+      return 'bg-[#0071E3]'
   }
 }
 
@@ -80,6 +46,7 @@ export function AgentConsole() {
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
 
   const [prompt, setPrompt] = useState('')
+  const [collapsed, setCollapsed] = useState(false)
   const feedEndRef = useRef<HTMLDivElement | null>(null)
   const byokReady = isBYOKConfigured(byokConfig)
 
@@ -95,162 +62,146 @@ export function AgentConsole() {
     await runUserInstruction(text)
   }
 
-  return (
-    <aside className="flex h-[340px] w-full shrink-0 flex-col border-t border-slate-800/80 bg-[#0c1017] lg:h-auto lg:w-[390px] lg:border-t-0 lg:border-l">
-      {/* Console Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-800/80 bg-[#0d121a] px-4 py-3">
-        <div className="flex items-center gap-2">
-          <Bot className="h-4 w-4 text-emerald-400" />
-          <h2 className="text-xs font-semibold tracking-wide text-slate-100 uppercase">
-            Agent Console
-          </h2>
-          <span
-            className={[
-              'inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-medium',
-              isReplaying
-                ? 'bg-sky-500/15 text-sky-300'
-                : isRunning
-                  ? 'bg-emerald-500/15 text-emerald-300'
-                  : 'bg-slate-800/90 text-slate-400',
-            ].join(' ')}
-          >
-            <Radio className={`h-2.5 w-2.5 ${isRunning || isReplaying ? 'animate-pulse' : ''}`} />
-            {isReplaying ? 'Replaying' : isRunning ? 'Active' : 'Idle'}
-          </span>
-        </div>
-
+  if (collapsed) {
+    return (
+      <aside className="hidden shrink-0 flex-col items-center border-l border-black/[0.06] bg-white py-3 lg:flex lg:w-12">
         <button
           type="button"
-          onClick={clearLogs}
-          disabled={agentLogs.length === 0 || isRunning || isReplaying}
-          title="Clear console logs"
-          className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-300 disabled:cursor-not-allowed disabled:opacity-40"
+          onClick={() => setCollapsed(false)}
+          aria-label="Expand Assistant panel"
+          title="Expand Assistant"
+          className="cursor-pointer rounded-lg p-2 text-[#6E6E73] transition hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
         >
-          <Trash2 className="h-3.5 w-3.5" />
+          <PanelRightOpen className="h-4 w-4" />
         </button>
+      </aside>
+    )
+  }
+
+  return (
+    <aside className="flex h-[320px] w-full shrink-0 flex-col border-t border-black/[0.06] bg-white lg:h-auto lg:w-[340px] lg:border-t-0 lg:border-l">
+      {/* Clean Editorial Header */}
+      <div className="flex shrink-0 items-center justify-between border-b border-black/[0.05] px-5 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <h2 className="text-[14px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+            Assistant
+          </h2>
+          {(isRunning || isReplaying) && (
+            <span className="flex items-center gap-1.5 text-[12px] text-[#0071E3]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#0071E3]" />
+              <span>{isReplaying ? 'Replaying' : 'Working'}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1">
+          {agentLogs.length > 0 && (
+            <button
+              type="button"
+              onClick={clearLogs}
+              disabled={isRunning || isReplaying}
+              className="cursor-pointer rounded-full px-2.5 py-1 text-[12px] font-medium text-[#86868B] transition hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-40"
+            >
+              Clear
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCollapsed(true)}
+            aria-label="Collapse Assistant panel"
+            title="Collapse Assistant"
+            className="hidden cursor-pointer rounded-lg p-1.5 text-[#86868B] transition hover:bg-[#F5F5F7] hover:text-[#1D1D1F] lg:inline-flex"
+          >
+            <PanelRightClose className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Log Feed */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+      {/* Vertical Activity Timeline */}
+      <div className="flex-1 overflow-y-auto px-5 py-5">
         {agentLogs.length === 0 ? (
-          <div className="flex h-full flex-col justify-between gap-4 py-2">
-            <div className="rounded-lg border border-slate-800/80 bg-[#0a0e15] p-3.5">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-                <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Multi-Agent OpBus Stream</span>
-              </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                Every agent step, tool call, and inbound A2A request appears here as a typed,
-                replayable operation.
+          <div className="flex h-full flex-col justify-between gap-6">
+            <div className="space-y-2 pt-2">
+              <p className="text-[14px] font-medium tracking-[-0.01em] text-[#1D1D1F]">
+                Local multi-agent timeline
               </p>
-
-              <div className="mt-3 flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void runSimulatedWorkflow()}
-                  className="cursor-pointer rounded-md bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/25"
-                >
-                  Run 5-Step Demo Simulation
-                </button>
-                {!byokReady && (
-                  <button
-                    type="button"
-                    onClick={() => setIsBYOKOpen(true)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-slate-300 transition hover:bg-slate-800"
-                  >
-                    <KeyRound className="h-3 w-3" />
-                    <span>Connect BYOK</span>
-                  </button>
-                )}
-              </div>
+              <p className="text-[13px] leading-relaxed text-[#6E6E73]">
+                Watch profiling, PII scrubbing, reconciliation, and anomaly audits stream here in
+                real time.
+              </p>
+              <button
+                type="button"
+                onClick={() => void runSimulatedWorkflow()}
+                className="mt-1 inline-flex cursor-pointer text-[13px] font-medium text-[#0071E3] transition hover:underline"
+              >
+                Run 5-step demo simulation →
+              </button>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="text-[10px] font-medium tracking-wider text-slate-500 uppercase">
-                Sample Instructions
+            <div className="space-y-2">
+              <p className="text-[11.5px] font-medium text-[#86868B]">Suggestions</p>
+              <div className="space-y-1.5">
+                {STARTER_PROMPTS.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => setPrompt(item)}
+                    className="block w-full cursor-pointer rounded-xl bg-[#F5F5F7] px-3.5 py-2.5 text-left text-[12.5px] leading-snug text-[#1D1D1F] transition hover:bg-[#EBEBF0]"
+                  >
+                    {item}
+                  </button>
+                ))}
               </div>
-              {STARTER_PROMPTS.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => setPrompt(item)}
-                  className="block w-full cursor-pointer rounded-md border border-slate-800/80 bg-slate-900/50 px-3 py-2 text-left text-xs text-slate-300 transition hover:border-slate-700 hover:bg-slate-900"
-                >
-                  {item}
-                </button>
-              ))}
             </div>
           </div>
         ) : (
-          <AnimatePresence initial={false}>
-            {agentLogs.map((entry) => {
-              const meta = AGENT_META[entry.agent]
-              return (
+          <div className="relative space-y-5 before:absolute before:top-2 before:bottom-2 before:left-[3px] before:w-px before:bg-black/[0.07]">
+            <AnimatePresence initial={false}>
+              {agentLogs.map((entry) => (
                 <motion.div
                   key={entry.id}
-                  initial={{ opacity: 0, y: 10, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  transition={{ duration: 0.2 }}
-                  className="rounded-lg border border-slate-800/90 bg-[#10151f] p-3 shadow-sm"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                  className="relative pl-5"
                 >
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${meta.pillClass}`}
-                      >
-                        {meta.label}
+                  <span
+                    className={`absolute top-[6px] left-0 h-[7px] w-[7px] rounded-full ring-4 ring-white ${getStatusDotClass(entry.status)}`}
+                  />
+
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                      <span className="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+                        {AGENT_NAMES[entry.agent]}
                       </span>
                       {entry.toolName && (
-                        <span className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                          <Wrench className="h-2.5 w-2.5 text-slate-400" />
+                        <span className="font-mono text-[11px] text-[#86868B]">
                           {entry.toolName}
                         </span>
                       )}
                     </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <StatusIcon status={entry.status} />
-                      <span className="font-mono text-[10px] text-slate-500">
-                        {entry.timestamp}
-                      </span>
-                    </div>
+                    <span className="shrink-0 tabular-nums text-[11px] text-[#86868B]">
+                      {entry.timestamp}
+                    </span>
                   </div>
 
-                  <p className="text-xs leading-relaxed text-slate-300">{entry.message}</p>
+                  <p className="mt-1 text-[13px] leading-[1.55] text-[#424245]">
+                    {entry.message}
+                  </p>
                 </motion.div>
-              )
-            })}
-          </AnimatePresence>
+              ))}
+            </AnimatePresence>
+          </div>
         )}
         <div ref={feedEndRef} />
       </div>
 
-      {/* Bottom Prompt Bar */}
+      {/* Floating Apple-Style Prompt Input */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="shrink-0 border-t border-slate-800/80 bg-[#0a0d13] p-3"
+        className="shrink-0 border-t border-black/[0.05] bg-white px-4 pt-3 pb-4"
       >
-        <div className="mb-2 flex items-center justify-between text-[11px]">
-          {byokReady ? (
-            <span className="inline-flex items-center gap-1.5 text-emerald-400">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-              <span className="truncate font-mono">
-                {PROVIDER_PRESETS[byokConfig.provider].shortLabel} • {byokConfig.model}
-              </span>
-            </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setIsBYOKOpen(true)}
-              className="cursor-pointer text-slate-400 underline decoration-slate-700 underline-offset-2 transition hover:text-emerald-300"
-            >
-              Add BYOK key for live LLM calls
-            </button>
-          )}
-          <span className="font-mono text-[10px] text-slate-500">metadata-only</span>
-        </div>
-
-        <div className="flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-950 px-2.5 py-1.5 focus-within:border-emerald-500/70">
+        <div className="flex items-center gap-2 rounded-2xl border border-black/[0.06] bg-[#F5F5F7] py-1.5 pr-1.5 pl-3.5 transition focus-within:border-[#0071E3]/40 focus-within:bg-white focus-within:ring-2 focus-within:ring-[#0071E3]/20">
           <input
             type="text"
             value={prompt}
@@ -258,19 +209,39 @@ export function AgentConsole() {
             disabled={isRunning || isReplaying}
             placeholder={
               byokReady
-                ? 'Ask GridPilot agents to profile, scrub, or reconcile...'
-                : 'Enter an instruction (or click Demo Run)...'
+                ? 'Ask GridPilot to profile, scrub, or audit…'
+                : 'Ask GridPilot…'
             }
-            className="w-full bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
+            className="w-full bg-transparent text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={!prompt.trim() || isRunning || isReplaying}
-            aria-label="Send agent instruction"
-            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md bg-emerald-500 text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+            aria-label="Send instruction"
+            className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0071E3] text-white transition hover:bg-[#0077ED] disabled:cursor-not-allowed disabled:bg-[#D2D2D7] disabled:text-white"
           >
-            <ArrowUp className="h-3.5 w-3.5" />
+            <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.2} />
           </button>
+        </div>
+
+        <div className="mt-2 flex items-center justify-between px-1 text-[11.5px] text-[#86868B]">
+          {byokReady ? (
+            <span className="flex items-center gap-1.5 truncate">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10B981]" />
+              <span className="truncate">
+                {PROVIDER_PRESETS[byokConfig.provider].shortLabel} · {byokConfig.model}
+              </span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setIsBYOKOpen(true)}
+              className="cursor-pointer text-[#6E6E73] transition hover:text-[#0071E3]"
+            >
+              Connect API key for live calls
+            </button>
+          )}
+          <span>Schema only</span>
         </div>
       </form>
     </aside>

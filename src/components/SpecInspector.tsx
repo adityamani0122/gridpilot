@@ -1,36 +1,26 @@
 import { useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
-import {
-  Check,
-  Copy,
-  FileJson2,
-  Globe,
-  Link2,
-  MessageSquareCode,
-  Radio,
-  Send,
-  X,
-} from 'lucide-react'
+import { Check, Copy, X } from 'lucide-react'
 import { useGridStore } from '../store/useGridStore'
 
 function JsonLine({ line }: { line: string }) {
   const keyMatch = /^(\s*)"([^"]+)":(.*)$/.exec(line)
   if (!keyMatch) {
-    return <span className="text-slate-400">{line}</span>
+    return <span className="text-[#86868B]">{line}</span>
   }
   const [, indent, key, rest] = keyMatch
   const trimmed = rest.trim()
 
-  let valueClass = 'text-slate-300'
-  if (trimmed.startsWith('"')) valueClass = 'text-emerald-300'
-  else if (trimmed.startsWith('true') || trimmed.startsWith('false')) valueClass = 'text-amber-300'
-  else if (/^-?\d/.test(trimmed)) valueClass = 'text-sky-300'
+  let valueClass = 'text-[#424245]'
+  if (trimmed.startsWith('"')) valueClass = 'text-[#0071E3]'
+  else if (trimmed.startsWith('true') || trimmed.startsWith('false')) valueClass = 'text-[#B54708]'
+  else if (/^-?\d/.test(trimmed)) valueClass = 'text-[#027A48]'
 
   return (
     <>
       <span>{indent}</span>
-      <span className="text-indigo-300">&quot;{key}&quot;</span>
-      <span className="text-slate-500">:</span>
+      <span className="font-medium text-[#1D1D1F]">&quot;{key}&quot;</span>
+      <span className="text-[#86868B]">:</span>
       <span className={valueClass}>{rest}</span>
     </>
   )
@@ -60,7 +50,7 @@ export function SpecInspector() {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1800)
     } catch {
-      // Clipboard blocked in restricted context
+      // Ignore clipboard restrictions
     }
   }
 
@@ -80,130 +70,105 @@ export function SpecInspector() {
   return (
     <AnimatePresence>
       {isOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            transition={{ duration: 0.2 }}
             onClick={() => setIsOpen(false)}
-            className="fixed inset-0 bg-black/65 backdrop-blur-[2px]"
+            className="fixed inset-0 bg-black/20 backdrop-blur-sm"
           />
 
           <motion.div
-            initial={{ opacity: 0, scale: 0.97, y: 8 }}
+            initial={{ opacity: 0, scale: 0.97, y: 10 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.18 }}
-            className="relative z-10 flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-800 bg-[#0d1118] shadow-2xl"
+            exit={{ opacity: 0, scale: 0.97, y: 10 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="relative z-10 flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-black/[0.06] bg-white shadow-[0_24px_64px_rgba(0,0,0,0.14)]"
           >
             {/* Header */}
-            <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
-              <div className="flex items-center gap-2.5">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-indigo-500/30 bg-indigo-500/10 text-indigo-300">
-                  <FileJson2 className="h-4 w-4" />
-                </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-semibold text-slate-100">
-                      Open Agentic Web Manifest
-                    </h2>
-                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
-                      /.well-known/agent-network.json
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    Live fetched capability manifest &amp; inbound A2A transport status
-                  </p>
-                </div>
+            <div className="flex items-start justify-between border-b border-black/[0.05] px-6 py-5">
+              <div>
+                <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                  Agent Network Specification
+                </h2>
+                <p className="mt-0.5 font-mono text-[12px] text-[#6E6E73]">
+                  /.well-known/agent-network.json
+                </p>
               </div>
 
               <button
                 type="button"
                 onClick={() => setIsOpen(false)}
                 aria-label="Close Agent Spec Inspector"
-                className="cursor-pointer rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                className="cursor-pointer rounded-full p-1.5 text-[#86868B] transition hover:bg-[#F5F5F7] hover:text-[#1D1D1F]"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {/* Live Inbound A2A Status Strip */}
-            <div className="grid grid-cols-1 gap-2 border-b border-slate-800/80 bg-[#0a0d13] px-5 py-3 sm:grid-cols-3">
-              <div className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/70 px-3 py-2">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
-                  <Globe className="h-3.5 w-3.5 text-indigo-400" />
-                  <span>WebMCP</span>
-                </div>
-                <span
-                  className={[
-                    'rounded-full px-2 py-0.5 font-mono text-[10px] font-medium',
-                    a2aStatus.webmcp === 'active'
-                      ? 'bg-emerald-500/15 text-emerald-300'
-                      : 'bg-slate-800 text-slate-400',
-                  ].join(' ')}
-                >
-                  {a2aStatus.webmcp === 'active'
-                    ? `Active (${a2aStatus.registeredTools})`
-                    : 'Not in Browser'}
+            {/* Quiet Inbound A2A Status Row */}
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-black/[0.05] bg-[#F9F9FB] px-6 py-3 text-[12.5px]">
+              <div className="flex flex-wrap items-center gap-5">
+                <span className="flex items-center gap-2 text-[#424245]">
+                  <span
+                    className={[
+                      'h-1.5 w-1.5 rounded-full',
+                      a2aStatus.webmcp === 'active' ? 'bg-[#10B981]' : 'bg-[#86868B]',
+                    ].join(' ')}
+                  />
+                  <span>
+                    WebMCP:{' '}
+                    <span className="text-[#6E6E73]">
+                      {a2aStatus.webmcp === 'active'
+                        ? `Active (${a2aStatus.registeredTools})`
+                        : 'Not in browser'}
+                    </span>
+                  </span>
+                </span>
+
+                <span className="flex items-center gap-2 text-[#424245]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
+                  <span>
+                    Deep-Link: <span className="text-[#6E6E73]">Listening (#task=)</span>
+                  </span>
+                </span>
+
+                <span className="flex items-center gap-2 text-[#424245]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#10B981]" />
+                  <span>
+                    PostMessage: <span className="text-[#6E6E73]">Listening</span>
+                  </span>
                 </span>
               </div>
 
-              <div className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/70 px-3 py-2">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
-                  <Link2 className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>Deep-Link</span>
-                </div>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
-                  {a2aStatus.deeplink === 'active' ? 'Listening (#task=)' : 'Init'}
+              {spec && (
+                <span className="tabular-nums text-[12px] text-[#86868B]">
+                  {Object.keys(spec.agents).length} agents · {spec.tools.length} tools
                 </span>
-              </div>
-
-              <div className="flex items-center justify-between rounded-md border border-slate-800 bg-slate-900/70 px-3 py-2">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
-                  <MessageSquareCode className="h-3.5 w-3.5 text-sky-400" />
-                  <span>PostMessage</span>
-                </div>
-                <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
-                  {a2aStatus.postMessage === 'active' ? 'Listening' : 'Init'}
-                </span>
-              </div>
+              )}
             </div>
 
-            {/* Summary badges */}
-            {spec && (
-              <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/70 px-5 py-2.5 text-[11px] text-slate-400">
-                <span className="inline-flex items-center gap-1 rounded border border-slate-800 bg-slate-900 px-2 py-0.5 font-mono text-slate-300">
-                  <Radio className="h-3 w-3 text-emerald-400" />
-                  {spec.network}@{spec.version}
-                </span>
-                <span>•</span>
-                <span>{Object.keys(spec.agents).length} Agents</span>
-                <span>•</span>
-                <span>{spec.tools.length} JSON-Schema Tools</span>
-                <span>•</span>
-                <span>{spec.byok.providers.length} BYOK Providers</span>
-              </div>
-            )}
-
-            {/* JSON Viewer */}
-            <div className="flex-1 overflow-auto bg-[#080b10] p-4">
+            {/* Light Neutral JSON Surface */}
+            <div className="flex-1 overflow-auto p-6">
               {specStatus === 'loading' && (
-                <div className="py-12 text-center text-xs text-slate-400">
-                  Fetching /.well-known/agent-network.json...
+                <div className="py-12 text-center text-[13px] text-[#6E6E73]">
+                  Loading /.well-known/agent-network.json…
                 </div>
               )}
 
               {specStatus === 'error' && (
-                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-200">
+                <div className="rounded-xl bg-[#FEF3F2] p-4 text-[13px] text-[#B42318]">
                   Failed to load manifest: {specError}
                 </div>
               )}
 
               {spec && (
-                <pre className="font-mono text-[11.5px] leading-relaxed">
+                <pre className="overflow-x-auto rounded-xl bg-[#F5F5F7] p-5 font-mono text-[12px] leading-[1.65]">
                   {jsonLines.map((line, idx) => (
-                    <div key={idx} className="flex hover:bg-slate-900/60">
-                      <span className="mr-4 w-7 shrink-0 select-none text-right text-slate-600">
+                    <div key={idx} className="flex rounded px-1 hover:bg-black/[0.03]">
+                      <span className="mr-4 w-7 shrink-0 select-none text-right tabular-nums text-[#86868B]/70">
                         {idx + 1}
                       </span>
                       <span className="whitespace-pre">
@@ -216,14 +181,13 @@ export function SpecInspector() {
             </div>
 
             {/* Footer */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0a0d13] px-5 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.05] bg-[#F9F9FB] px-6 py-4">
               <button
                 type="button"
                 onClick={handleTestPostMessage}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
+                className="cursor-pointer rounded-full px-3.5 py-1.5 text-[13px] font-medium text-[#0071E3] transition hover:bg-[#0071E3]/8"
               >
-                <Send className="h-3.5 w-3.5 text-sky-400" />
-                <span>Send Test postMessage A2A Call</span>
+                Send Test postMessage A2A Call
               </button>
 
               <div className="flex items-center gap-2">
@@ -231,16 +195,16 @@ export function SpecInspector() {
                   type="button"
                   onClick={() => void handleCopy()}
                   disabled={!spec}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#E8E8ED] px-4 py-1.5 text-[13px] font-medium text-[#1D1D1F] transition hover:bg-[#DCDCE2] disabled:opacity-50"
                 >
                   {copied ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                      <span className="text-emerald-300">Copied</span>
+                      <Check className="h-3.5 w-3.5 text-[#027A48]" />
+                      <span className="text-[#027A48]">Copied</span>
                     </>
                   ) : (
                     <>
-                      <Copy className="h-3.5 w-3.5 text-slate-400" />
+                      <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
                       <span>Copy JSON</span>
                     </>
                   )}
@@ -248,9 +212,9 @@ export function SpecInspector() {
                 <button
                   type="button"
                   onClick={() => setIsOpen(false)}
-                  className="cursor-pointer rounded-md bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700"
+                  className="cursor-pointer rounded-full bg-[#1D1D1F] px-4 py-1.5 text-[13px] font-medium text-white transition hover:bg-[#3A3A3C]"
                 >
-                  Close
+                  Done
                 </button>
               </div>
             </div>

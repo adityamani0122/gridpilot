@@ -1,12 +1,4 @@
-import {
-  FileJson2,
-  KeyRound,
-  Layers,
-  Loader2,
-  Play,
-  RotateCcw,
-  ShieldCheck,
-} from 'lucide-react'
+import { Loader2 } from 'lucide-react'
 import { runSimulatedWorkflow } from '../runtime/agentRuntime'
 import { isBYOKConfigured } from '../runtime/llmAdapter'
 import { replayLastRun } from '../runtime/opBus'
@@ -16,7 +8,6 @@ export function TopBar() {
   const isRunning = useGridStore((s) => s.isRunning)
   const isReplaying = useGridStore((s) => s.isReplaying)
   const hasReplayLog = useGridStore((s) => s.hasReplayLog)
-  const specStatus = useGridStore((s) => s.specStatus)
   const byokConfig = useGridStore((s) => s.byokConfig)
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
   const setIsSpecOpen = useGridStore((s) => s.setIsSpecOpen)
@@ -24,110 +15,100 @@ export function TopBar() {
   const byokConnected = isBYOKConfigured(byokConfig)
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-800/80 bg-[#0d1118] px-4">
-      {/* Brand + Privacy Shield */}
-      <div className="flex min-w-0 items-center gap-3">
+    <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-black/[0.06] bg-white/80 px-5 backdrop-blur-xl">
+      {/* Left: Minimal Monochrome Mark + Wordmark + Quiet Privacy Indicator */}
+      <div className="flex min-w-0 items-center gap-3.5">
         <div className="flex shrink-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
-            <Layers className="h-4 w-4" />
-          </div>
-          <div className="flex flex-col leading-tight">
-            <div className="flex items-center gap-1.5">
-              <span className="whitespace-nowrap text-sm font-semibold tracking-tight text-slate-100">
-                GridPilot Pro
-              </span>
-              <span className="rounded border border-slate-700/80 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-400">
-                v1.0
-              </span>
-            </div>
-            <span className="hidden whitespace-nowrap text-[11px] text-slate-500 xl:inline">
-              Agentic Data &amp; Reconciliation Workbench
-            </span>
-          </div>
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 20 20"
+            fill="none"
+            aria-hidden="true"
+            className="shrink-0 text-[#1D1D1F]"
+          >
+            <rect
+              x="2.25"
+              y="2.25"
+              width="15.5"
+              height="15.5"
+              rx="4"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            />
+            <path
+              d="M2.5 7.5H17.5M8.25 7.5V17.5"
+              stroke="currentColor"
+              strokeWidth="1.5"
+            />
+          </svg>
+          <span className="whitespace-nowrap text-[15px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+            GridPilot
+          </span>
         </div>
 
-        <div className="hidden h-5 w-px shrink-0 bg-slate-800 lg:block" />
+        <span className="hidden h-3.5 w-px shrink-0 bg-black/[0.08] sm:block" />
 
-        {/* Prominent Emerald Privacy Shield Badge */}
         <div
-          className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300 lg:flex"
-          title="Zero-upload local browser architecture: raw customer data stays inside your browser."
+          className="hidden items-center gap-2 whitespace-nowrap text-[12.5px] text-[#6E6E73] sm:flex"
+          title="Zero-upload local browser engine: raw table rows stay strictly inside your browser."
         >
-          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-          <span>0 Rows Sent to Cloud • Local Engine</span>
+          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#10B981]" />
+          <span>Local Engine • 0 rows sent</span>
         </div>
       </div>
 
-      {/* Action Controls */}
-      <div className="flex shrink-0 items-center gap-2">
-        <button
-          type="button"
-          onClick={() => void runSimulatedWorkflow()}
-          disabled={isRunning || isReplaying}
-          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          {isRunning ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <Play className="h-3.5 w-3.5 fill-current" />
-          )}
-          <span>{isRunning ? 'Running...' : 'Demo Run'}</span>
-        </button>
-
+      {/* Right: Quiet Ghost Actions + Single Primary Pill CTA */}
+      <div className="flex shrink-0 items-center gap-1.5">
         <button
           type="button"
           onClick={() => void replayLastRun()}
           disabled={!hasReplayLog || isRunning || isReplaying}
           title={
             hasReplayLog
-              ? 'Deterministically replay last agent run with zero LLM API calls'
-              : 'Run a workflow first to enable zero-API replay'
+              ? 'Deterministically replay the last run with zero LLM API calls'
+              : 'Run a workflow first to enable Replay'
           }
           className={[
-            'inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-40',
+            'inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] font-medium transition disabled:cursor-not-allowed disabled:opacity-35',
             isReplaying
-              ? 'animate-pulse border-sky-400/70 bg-sky-500/15 text-sky-200'
-              : 'border-slate-700/80 bg-slate-900 text-slate-200 hover:border-slate-600 hover:bg-slate-800',
+              ? 'animate-pulse bg-[#0071E3]/10 text-[#0071E3]'
+              : 'text-[#6E6E73] hover:bg-black/[0.04] hover:text-[#1D1D1F]',
           ].join(' ')}
         >
-          <RotateCcw className={`h-3.5 w-3.5 ${isReplaying ? 'animate-spin' : ''}`} />
-          <span className="hidden sm:inline">
-            {isReplaying ? 'Replaying...' : 'Replay Last Run'}
-          </span>
+          <span>{isReplaying ? 'Replaying…' : 'Replay'}</span>
         </button>
 
         <button
           type="button"
           onClick={() => setIsSpecOpen(true)}
-          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800"
+          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] font-medium text-[#6E6E73] transition hover:bg-black/[0.04] hover:text-[#1D1D1F]"
         >
-          <FileJson2 className="h-3.5 w-3.5 text-slate-400" />
-          <span className="hidden md:inline">Agent Spec</span>
-          <span
-            className={[
-              'h-1.5 w-1.5 rounded-full',
-              specStatus === 'loaded'
-                ? 'bg-emerald-400'
-                : specStatus === 'error'
-                  ? 'bg-rose-400'
-                  : 'bg-amber-400',
-            ].join(' ')}
-          />
+          <span>Spec</span>
         </button>
 
         <button
           type="button"
           onClick={() => setIsBYOKOpen(true)}
-          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-700/80 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-600 hover:bg-slate-800"
+          className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] font-medium text-[#6E6E73] transition hover:bg-black/[0.04] hover:text-[#1D1D1F]"
         >
-          <KeyRound className="h-3.5 w-3.5 text-slate-400" />
-          <span className="hidden sm:inline">API Key (BYOK)</span>
-          <span
-            className={[
-              'h-2 w-2 rounded-full',
-              byokConnected ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]' : 'bg-slate-600',
-            ].join(' ')}
-          />
+          <span>API Key</span>
+          {byokConnected && (
+            <span
+              className="h-1.5 w-1.5 rounded-full bg-[#10B981]"
+              aria-label="API Key configured"
+            />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void runSimulatedWorkflow()}
+          disabled={isRunning || isReplaying}
+          className="ml-1.5 inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full bg-[#0071E3] px-4 py-1.5 text-[13px] font-medium text-white transition hover:bg-[#0077ED] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071E3] disabled:cursor-not-allowed disabled:opacity-55"
+        >
+          {isRunning && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+          <span>{isRunning ? 'Running…' : 'Demo Run'}</span>
         </button>
       </div>
     </header>
