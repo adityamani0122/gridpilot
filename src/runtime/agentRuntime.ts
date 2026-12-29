@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { detectAnomalies, type AnomalySummary } from '../engine/auditor'
 import { getSchemaSummary } from '../engine/duckdbClient'
 import {
   buildDeduplicateSQL,
@@ -7,12 +8,23 @@ import {
   type TableProfile,
 } from '../engine/profiler'
 import {
+  reconcileTables,
+  type ReconcileStatus,
+  type ReconciliationSummary,
+} from '../engine/reconciler'
+import {
   chatCompletion,
   isBYOKConfigured,
   type ChatMessage,
   type OpenAIToolDefinition,
 } from './llmAdapter'
-import { beginRecordedRun, dispatchOp, type AgentRole } from './opBus'
+import {
+  beginRecordedRun,
+  dispatchOp,
+  type AgentRole,
+  type DiscrepancyCategory,
+  type DiscrepancyItem,
+} from './opBus'
 import { useGridStore, type AgentNetworkSpec } from '../store/useGridStore'
 
 const AgentNetworkSpecSchema = z.object({
@@ -211,6 +223,14 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
+function resolvePhysicalNameForTable(baseTable: string): string {
+  const state = useGridStore.getState()
+  const track = state.snapshotsByTable[baseTable]
+  const activeSnap =
+    track && track.entries[track.index] ? track.entries[track.index] : null
+  return activeSnap ? activeSnap.tableName : baseTable
+}
+
 function getActivePhysicalTable(): {
   baseTable: string
   physicalTable: string
@@ -219,12 +239,9 @@ function getActivePhysicalTable(): {
   if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) {
     return null
   }
-  const track = state.snapshotsByTable[state.activeTableName]
-  const activeSnap =
-    track && track.entries[track.index] ? track.entries[track.index] : null
   return {
     baseTable: state.activeTableName,
-    physicalTable: activeSnap ? activeSnap.tableName : state.activeTableName,
+    physicalTable: resolvePhysicalNameForTable(state.activeTableName),
   }
 }
 
@@ -382,7 +399,6 @@ export async function runLocalScrubPII(): Promise<boolean> {
 
     if (!snapResult) return false
 
-    // Re-profile the newly created snapshot locally so the summary strip reflects 0 PII
     const updatedProfile = await profileTable(
       snapResult.snapshot.tableName,
       ctx.baseTable,
@@ -504,6 +520,344 @@ export async function runLocalDeduplicate(): Promise<boolean> {
   }
 }
 
+// ============================================================================
+// PHASE 4: REAL MULTI-FILE RECONCILIATION & STATISTICAL ANOMALY AUDITOR
+// ============================================================================
+
+function mapReconcileStatus(status: ReconcileStatus): {
+  category: DiscrepancyCategory
+  label: string
+} {
+  switch (status) {
+    case 'MISSING_IN_PAYOUTS':
+      return { category: 'MISSING', label: 'Missing Payout' }
+    case 'ORPHAN_IN_PAYOUTS':
+      return { category: 'MISSING', label: 'Orphan Payout' }
+    case 'AMOUNT_VARIANCE':
+      return { category: 'VARIANCE', label: 'Amount Variance' }
+    case 'DUPLICATE_PAYOUT':
+      return { category: 'DUPLICATE', label: 'Duplicate Payout' }
+    case 'MATCHED':
+      return { category: 'VARIANCE', label: 'Matched' }
+  }
+}
+
+async function appendOptionalBYOKExecutiveNote(
+  kind: 'reconciliation' | 'anomaly',
+  aggregateKpis: ReconciliationSummary | AnomalySummary,
+): Promise<void> {
+  const store = useGridStore.getState()
+  if (!isBYOKConfigured(store.byokConfig)) return
+
+  try {
+    // STRICT ZERO-UPLOAD: Only aggregate KPI counts/totals are sent — never raw rows.
+    const response = await chatCompletion(
+      store.byokConfig,
+      [
+        {
+          role: 'system',
+          content:
+            'You are a concise financial audit advisor. Write a crisp 2-sentence executive audit takeaway based strictly on the provided aggregate KPI metrics. Do not invent numbers.',
+        },
+        {
+          role: 'user',
+          content: `Audit type: ${kind}\nAggregate KPIs (0 raw rows included):\n${JSON.stringify(aggregateKpis)}`,
+        },
+      ],
+      undefined,
+      { maxTokens: 120, temperature: 0.2 },
+    )
+
+    const note = response.content.trim()
+    if (note) {
+      dispatchOp({
+        type: 'addAgentLog',
+        agent: 'auditor',
+        status: 'info',
+        toolName: 'executive_summary',
+        message: note,
+        timestamp: nowTime(),
+      })
+    }
+  } catch {
+    // Never fail local audit if optional BYOK commentary call fails
+  }
+}
+
+export async function runLocalReconcile(): Promise<boolean> {
+  const store = useGridStore.getState()
+  if (store.isRunning || store.isReplaying) return false
+
+  const sourceTables = store.loadedTables.filter(
+    (t) => t.name !== 'reconciliation_audit',
+  )
+  if (sourceTables.length < 2) {
+    dispatchOp(
+      {
+        type: 'addAgentLog',
+        agent: 'sql_architect',
+        status: 'warning',
+        toolName: 'reconcile_files',
+        message:
+          'Load at least 2 local tables (e.g., store_orders + upi_payouts) before running multi-file reconciliation.',
+        timestamp: nowTime(),
+      },
+      { record: false },
+    )
+    return false
+  }
+
+  const leftTable = sourceTables[0].name
+  const rightTable = sourceTables[1].name
+  const leftPhysical = resolvePhysicalNameForTable(leftTable)
+  const rightPhysical = resolvePhysicalNameForTable(rightTable)
+
+  beginRecordedRun()
+  store.setIsRunning(true)
+
+  try {
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'orchestrator',
+      status: 'running',
+      message: `Reconciling "${leftTable}" against "${rightTable}" locally inside DuckDB-WASM (0 raw rows uploaded).`,
+      timestamp: nowTime(),
+    })
+
+    const result = await reconcileTables(leftTable, rightTable, {
+      leftPhysicalTable: leftPhysical,
+      rightPhysicalTable: rightPhysical,
+    })
+
+    await useGridStore
+      .getState()
+      .registerMaterializedAuditTable(result.resultTableName, result.rowHighlights)
+
+    useGridStore
+      .getState()
+      .addRecipeSqlStep(
+        `Reconcile ${leftTable} vs ${rightTable} on ${result.plan.joinKey}`,
+        result.sql,
+      )
+
+    const discrepancyItems: DiscrepancyItem[] = result.discrepancies.map((d) => {
+      const mapped = mapReconcileStatus(d.category)
+      return {
+        id: `rec_${result.resultTableName}_${d.rowIndex}_${d.category}`,
+        tableName: result.resultTableName,
+        rowIndex: d.rowIndex,
+        keyLabel: d.key,
+        category: mapped.category,
+        statusLabel: mapped.label,
+        severity: d.severity,
+        leftAmount: d.leftAmount,
+        rightAmount: d.rightAmount,
+        variance: d.variance,
+        currency: result.summary.currency,
+        reason: d.reason,
+      }
+    })
+
+    dispatchOp({
+      type: 'setDiscrepancyReport',
+      mode: 'replace',
+      discrepancies: discrepancyItems,
+      reconciliationSummary: result.summary,
+    })
+
+    const amberRowIds = result.discrepancies
+      .filter((d) => d.category === 'AMOUNT_VARIANCE')
+      .map((d) => d.rowIndex)
+    const redRowIds = result.discrepancies
+      .filter((d) => d.category !== 'AMOUNT_VARIANCE')
+      .map((d) => d.rowIndex)
+
+    if (amberRowIds.length > 0) {
+      dispatchOp({
+        type: 'highlightRows',
+        tableName: result.resultTableName,
+        rowIds: amberRowIds,
+        color: 'amber',
+        reason: 'Settlement amount variance',
+      })
+    }
+    if (redRowIds.length > 0) {
+      dispatchOp({
+        type: 'highlightRows',
+        tableName: result.resultTableName,
+        rowIds: redRowIds,
+        color: 'red',
+        reason: 'Missing or duplicate payout',
+      })
+    }
+
+    // Preserve exact per-row audit reasons on the grid highlights
+    useGridStore
+      .getState()
+      .setTableHighlights(result.resultTableName, result.rowHighlights)
+
+    const { summary } = result
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'sql_architect',
+      status: discrepancyItems.length > 0 ? 'warning' : 'success',
+      toolName: 'reconcile_files',
+      sql: result.sql,
+      message: `Joined "${leftTable}" × "${rightTable}" on "${result.plan.joinKey}" (${summary.durationMs} ms): ${summary.matchRatePct}% matched (${summary.matchedCount}/${summary.totalRows}), ${summary.missingCount} missing payout${summary.missingCount === 1 ? '' : 's'}, ${summary.varianceCount} amount variance${summary.varianceCount === 1 ? '' : 's'}, ${summary.duplicatePayoutCount} duplicate payout${summary.duplicatePayoutCount === 1 ? '' : 's'}. Materialized "${result.resultTableName}".`,
+      timestamp: nowTime(),
+    })
+
+    dispatchOp({ type: 'setActiveTab', tab: 'discrepancies' })
+
+    dispatchOp({
+      type: 'addBannerAlert',
+      level: discrepancyItems.length > 0 ? 'warning' : 'success',
+      text: `Reconciliation complete (${summary.matchRatePct}% match): ${summary.missingCount} missing, ${summary.varianceCount} variances, ${summary.duplicatePayoutCount} duplicates flagged.`,
+    })
+
+    await appendOptionalBYOKExecutiveNote('reconciliation', summary)
+    return true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Multi-file reconciliation failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'sql_architect',
+      status: 'error',
+      toolName: 'reconcile_files',
+      message: `Reconciliation failed: ${msg}`,
+      timestamp: nowTime(),
+    })
+    return false
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+export async function runLocalAnomalyAudit(): Promise<boolean> {
+  const ctx = getActivePhysicalTable()
+  if (!ctx) return false
+
+  const store = useGridStore.getState()
+  if (store.isRunning || store.isReplaying) return false
+
+  beginRecordedRun()
+  store.setIsRunning(true)
+
+  try {
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'auditor',
+      status: 'running',
+      message: `Scanning "${ctx.baseTable}" locally for Z-score outliers (|z| ≥ 2.5) and duplicate IDs inside DuckDB-WASM…`,
+      timestamp: nowTime(),
+    })
+
+    const audit = await detectAnomalies(ctx.physicalTable, ctx.baseTable)
+
+    useGridStore
+      .getState()
+      .addRecipeSqlStep(`Anomaly & Duplicate ID Audit (${ctx.baseTable})`, audit.sql)
+
+    const anomalyItems: DiscrepancyItem[] = audit.anomalies.map((a) => ({
+      id: `anom_${ctx.baseTable}_${a.rowIndex}_${a.category}_${a.column}`,
+      tableName: ctx.baseTable,
+      rowIndex: a.rowIndex,
+      keyLabel: a.keyLabel,
+      category: a.category === 'OUTLIER' ? 'OUTLIER' : 'DUPLICATE',
+      statusLabel:
+        a.category === 'OUTLIER' ? 'Statistical Outlier' : 'Duplicate ID',
+      severity: a.severity,
+      leftAmount: typeof a.value === 'number' ? a.value : null,
+      rightAmount: null,
+      variance: null,
+      currency: a.currency,
+      metricLabel:
+        a.zScore !== null
+          ? `z = ${a.zScore >= 0 ? '+' : ''}${a.zScore.toFixed(1)}σ`
+          : a.column,
+      reason: a.reason,
+    }))
+
+    dispatchOp({
+      type: 'setDiscrepancyReport',
+      mode: 'merge',
+      discrepancies: anomalyItems,
+      anomalySummary: audit.summary,
+    })
+
+    const highIds = audit.anomalies
+      .filter((a) => a.severity === 'high')
+      .map((a) => a.rowIndex)
+    const medIds = audit.anomalies
+      .filter((a) => a.severity === 'medium')
+      .map((a) => a.rowIndex)
+
+    if (medIds.length > 0) {
+      dispatchOp({
+        type: 'highlightRows',
+        tableName: ctx.baseTable,
+        rowIds: medIds,
+        color: 'amber',
+        reason: 'Duplicate ID or moderate anomaly',
+      })
+    }
+    if (highIds.length > 0) {
+      dispatchOp({
+        type: 'highlightRows',
+        tableName: ctx.baseTable,
+        rowIds: highIds,
+        color: 'red',
+        reason: 'High-severity statistical outlier',
+      })
+    }
+
+    // Preserve exact per-row Z-score / duplicate explanations on grid highlights
+    useGridStore
+      .getState()
+      .setTableHighlights(ctx.baseTable, audit.rowHighlights)
+
+    const { summary } = audit
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'auditor',
+      status: anomalyItems.length > 0 ? 'warning' : 'success',
+      toolName: 'detect_anomalies',
+      sql: audit.sql,
+      message: `Scanned ${summary.scannedRows.toLocaleString()} rows across [${summary.columnsScanned.join(', ') || 'IDs'}] in ${summary.durationMs} ms (0 API calls): found ${summary.outlierCount} statistical outlier${summary.outlierCount === 1 ? '' : 's'} and ${summary.duplicateIdCount} duplicate ID${summary.duplicateIdCount === 1 ? '' : 's'}.`,
+      timestamp: nowTime(),
+    })
+
+    dispatchOp({
+      type: 'addBannerAlert',
+      level: anomalyItems.length > 0 ? 'warning' : 'success',
+      text:
+        anomalyItems.length > 0
+          ? `Anomaly Auditor flagged ${summary.outlierCount} outlier${summary.outlierCount === 1 ? '' : 's'} and ${summary.duplicateIdCount} duplicate ID${summary.duplicateIdCount === 1 ? '' : 's'} in "${ctx.baseTable}".`
+          : `Anomaly Auditor scanned "${ctx.baseTable}" — no statistical outliers or duplicate IDs detected.`,
+    })
+
+    await appendOptionalBYOKExecutiveNote('anomaly', summary)
+    return true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Anomaly audit failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'auditor',
+      status: 'error',
+      toolName: 'detect_anomalies',
+      message: `Anomaly scan failed: ${msg}`,
+      timestamp: nowTime(),
+    })
+    return false
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+// ============================================================================
+// SELF-HEALING BYOK SQL ARCHITECT (ZERO-UPLOAD SCHEMA-ONLY)
+// ============================================================================
+
 function parseSQLArchitectJson(rawContent: string): {
   explanation: string
   sql: string
@@ -541,10 +895,6 @@ function validateSafeSelectSQL(rawSql: string): string {
   return normalized
 }
 
-/**
- * Self-Healing BYOK SQL Architect (Strict Zero-Upload Privacy: Schema + 5 Masked Samples Only)
- * Max 2 automatic DuckDB error-driven retries.
- */
 async function runSelfHealingSQLArchitect(instruction: string): Promise<void> {
   const ctx = getActivePhysicalTable()
   if (!ctx) return
@@ -557,7 +907,7 @@ async function runSelfHealingSQLArchitect(instruction: string): Promise<void> {
         agent: 'system',
         status: 'info',
         message:
-          'Connect a BYOK API key (top right "API Key") for freeform natural-language SQL, or use the zero-key local actions above (Profile Table, Mask PII, Deduplicate).',
+          'Connect a BYOK API key (top right "API Key") for freeform natural-language SQL, or use the zero-key local actions above (Profile Table, Mask PII, Deduplicate, Scan Anomalies, Reconcile Tables).',
         timestamp: nowTime(),
       },
       { record: false },
@@ -577,7 +927,6 @@ async function runSelfHealingSQLArchitect(instruction: string): Promise<void> {
   })
 
   try {
-    // Strictly build Zero-Upload schema context (0 raw rows ever leave browser)
     const [schemaSummary, profile] = await Promise.all([
       getSchemaSummary(ctx.physicalTable),
       profileTable(ctx.physicalTable, ctx.baseTable),
@@ -719,7 +1068,6 @@ async function runSelfHealingSQLArchitect(instruction: string): Promise<void> {
             timestamp: nowTime(),
           })
 
-          // Send ONLY failed SQL + DuckDB error message back to LLM for self-repair (0 raw rows!)
           messages.push({ role: 'assistant', content: response.content })
           messages.push({
             role: 'user',
@@ -1139,8 +1487,25 @@ export async function runUserInstruction(instruction: string): Promise<void> {
   const store = useGridStore.getState()
   if (store.isRunning || store.isReplaying) return
 
-  // When a real local DuckDB-WASM table is active, route to Phase 3 Self-Healing SQL Architect
+  // When a real local DuckDB-WASM table is active, check deterministic audit intents first, then SQL Architect
   if (store.activeSourceMode === 'duckdb' && store.activeTableName) {
+    const sourceTableCount = store.loadedTables.filter(
+      (t) => t.name !== 'reconciliation_audit',
+    ).length
+
+    if (
+      /\breconcil|match.*payout|compare.*table|missing.*payout/i.test(trimmed) &&
+      sourceTableCount >= 2
+    ) {
+      await runLocalReconcile()
+      return
+    }
+
+    if (/\banomal|outlier|z-?score|suspicious|audit.*amount/i.test(trimmed)) {
+      await runLocalAnomalyAudit()
+      return
+    }
+
     await runSelfHealingSQLArchitect(trimmed)
     return
   }
@@ -1153,7 +1518,7 @@ export async function runUserInstruction(instruction: string): Promise<void> {
         agent: 'system',
         status: 'warning',
         message:
-          'No BYOK API key configured. Open "API Key" to connect OpenAI / Gemini / Groq / OpenRouter / Otari, load local files for zero-key profiling & PII scrubbing, or click "Demo Run".',
+          'No BYOK API key configured. Open "API Key" to connect OpenAI / Gemini / Groq / OpenRouter / Otari, load local files for zero-key profiling & reconciliation, or click "Demo Run".',
         timestamp: nowTime(),
       },
       { record: false },
@@ -1286,8 +1651,8 @@ export function invokeInboundA2ATool(
     timestamp: nowTime(),
   })
 
-  // Route profile_data / scrub_pii to live local DuckDB tools if a real table is loaded
   const ctx = getActivePhysicalTable()
+  const store = useGridStore.getState()
   if (ctx && toolName === 'profile_data') {
     void runLocalProfile()
     return {
@@ -1302,6 +1667,25 @@ export function invokeInboundA2ATool(
       ok: true,
       tool: toolName,
       summary: `Triggered live DuckDB PII scrubber on "${ctx.baseTable}".`,
+    }
+  }
+  if (
+    toolName === 'reconcile_files' &&
+    store.loadedTables.filter((t) => t.name !== 'reconciliation_audit').length >= 2
+  ) {
+    void runLocalReconcile()
+    return {
+      ok: true,
+      tool: toolName,
+      summary: 'Triggered live DuckDB multi-file reconciliation.',
+    }
+  }
+  if (ctx && toolName === 'detect_anomalies') {
+    void runLocalAnomalyAudit()
+    return {
+      ok: true,
+      tool: toolName,
+      summary: `Triggered live DuckDB anomaly scan on "${ctx.baseTable}".`,
     }
   }
 

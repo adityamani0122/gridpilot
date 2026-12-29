@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { AnomalySummary } from '../engine/auditor'
 import {
   createSnapshot,
   initDuckDB,
@@ -12,6 +13,7 @@ import {
   type SnapshotEntry,
 } from '../engine/duckdbClient'
 import type { TableProfile } from '../engine/profiler'
+import type { ReconciliationSummary } from '../engine/reconciler'
 import {
   clearBYOKConfig,
   loadBYOKConfig,
@@ -21,6 +23,8 @@ import {
 import type {
   AgentLogEntry,
   BannerAlert,
+  DiscrepancyFilter,
+  DiscrepancyItem,
   RowHighlight,
   UIOp,
   WorkspaceTab,
@@ -85,6 +89,19 @@ export interface A2AListenerStatus {
   registeredTools: number
 }
 
+export interface RecipeSqlStep {
+  id: string
+  label: string
+  sql: string
+  timestamp: string
+}
+
+export interface ScrollToRowRequest {
+  tableName: string
+  rowIndex: number
+  token: number
+}
+
 interface TableSnapshotTrack {
   entries: SnapshotEntry[]
   index: number
@@ -104,6 +121,7 @@ interface GridStoreState {
   banners: BannerAlert[]
   highlightedRows: Record<number, RowHighlight>
   rowHighlights: Record<number, RowHighlight>
+  highlightsByTable: Record<string, Record<number, RowHighlight>>
   isRunning: boolean
   isReplaying: boolean
   hasReplayLog: boolean
@@ -127,6 +145,14 @@ interface GridStoreState {
   snapshotsByTable: Record<string, TableSnapshotTrack>
   snapshotHistory: SnapshotEntry[]
   historyIndex: number
+
+  // Phase 4 Reconciliation & Anomaly Audit state
+  discrepancies: DiscrepancyItem[]
+  reconciliationSummary: ReconciliationSummary | null
+  anomalySummary: AnomalySummary | null
+  activeDiscrepancyFilter: DiscrepancyFilter
+  scrollToRowRequest: ScrollToRowRequest | null
+  recipeSqlSteps: RecipeSqlStep[]
 
   // Phase 1 actions
   setActiveTab: (tab: WorkspaceTab) => void
@@ -160,6 +186,20 @@ interface GridStoreState {
   redo: () => Promise<void>
   setTableProfile: (physicalTableName: string, profile: TableProfile) => void
   clearTableError: () => void
+
+  // Phase 4 Reconciliation, Anomaly & Jump-to-Row actions
+  setActiveDiscrepancyFilter: (filter: DiscrepancyFilter) => void
+  addRecipeSqlStep: (label: string, sql: string) => void
+  registerMaterializedAuditTable: (
+    tableName: string,
+    rowHighlights: Record<number, RowHighlight>,
+  ) => Promise<void>
+  setTableHighlights: (
+    tableName: string,
+    highlights: Record<number, RowHighlight>,
+  ) => void
+  jumpToGridRow: (tableName: string, rowIndex: number) => Promise<void>
+  clearScrollToRowRequest: () => void
 }
 
 let idCounter = 0
@@ -206,6 +246,7 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
   banners: [],
   highlightedRows: {},
   rowHighlights: {},
+  highlightsByTable: {},
   isRunning: false,
   isReplaying: false,
   hasReplayLog: false,
@@ -228,6 +269,13 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
   snapshotsByTable: {},
   snapshotHistory: [],
   historyIndex: -1,
+
+  discrepancies: [],
+  reconciliationSummary: null,
+  anomalySummary: null,
+  activeDiscrepancyFilter: 'all',
+  scrollToRowRequest: null,
+  recipeSqlSteps: [],
 
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -289,19 +337,36 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
           }
 
         case 'highlightRows': {
-          const nextHighlights: Record<number, RowHighlight> = {
-            ...state.highlightedRows,
-          }
+          const targetTable = op.tableName ?? state.activeTableName
+          const baseMap =
+            targetTable && state.highlightsByTable[targetTable]
+              ? { ...state.highlightsByTable[targetTable] }
+              : targetTable === state.activeTableName
+                ? { ...state.highlightedRows }
+                : {}
+
           for (const rowId of op.rowIds) {
-            nextHighlights[rowId] = {
+            baseMap[rowId] = {
               rowId,
               color: op.color,
               reason: op.reason,
             }
           }
+
+          const nextByTable = targetTable
+            ? { ...state.highlightsByTable, [targetTable]: baseMap }
+            : state.highlightsByTable
+
+          if (!targetTable || targetTable === state.activeTableName) {
+            return {
+              highlightedRows: baseMap,
+              rowHighlights: baseMap,
+              highlightsByTable: nextByTable,
+            }
+          }
+
           return {
-            highlightedRows: nextHighlights,
-            rowHighlights: nextHighlights,
+            highlightsByTable: nextByTable,
           }
         }
 
@@ -337,30 +402,65 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
             tableError: null,
           }
         }
+
+        case 'setDiscrepancyReport': {
+          const nextDiscrepancies =
+            op.mode === 'replace'
+              ? op.discrepancies
+              : [
+                  ...state.discrepancies.filter(
+                    (existing) =>
+                      !op.discrepancies.some((incoming) => incoming.id === existing.id),
+                  ),
+                  ...op.discrepancies,
+                ]
+
+          return {
+            discrepancies: nextDiscrepancies,
+            reconciliationSummary:
+              op.reconciliationSummary !== undefined
+                ? op.reconciliationSummary
+                : state.reconciliationSummary,
+            anomalySummary:
+              op.anomalySummary !== undefined
+                ? op.anomalySummary
+                : state.anomalySummary,
+            activeDiscrepancyFilter: 'all',
+          }
+        }
       }
     }),
 
   clearLogs: () => set({ agentLogs: [], banners: [] }),
 
   resetTransientUI: () =>
-    set({
+    set((state) => ({
       activeTab: 'grid',
       agentLogs: [],
       banners: [],
       highlightedRows: {},
       rowHighlights: {},
-      mockRows: [],
-      mockColumns: [],
-      activeTableName: '',
-      activeSourceMode: 'empty',
-      gridColumns: [],
-      gridRows: [],
-      totalRowCount: 0,
-      lastQueryMs: null,
-      snapshotHistory: [],
-      historyIndex: -1,
+      discrepancies: [],
+      reconciliationSummary: null,
+      anomalySummary: null,
+      activeDiscrepancyFilter: 'all',
+      scrollToRowRequest: null,
       tableError: null,
-    }),
+      ...(state.activeSourceMode !== 'duckdb'
+        ? {
+            mockRows: [],
+            mockColumns: [],
+            activeTableName: '',
+            activeSourceMode: 'empty' as const,
+            gridColumns: [],
+            gridRows: [],
+            totalRowCount: 0,
+            lastQueryMs: null,
+            snapshotHistory: [],
+            historyIndex: -1,
+          }
+        : {}),
+    })),
 
   resetWorkspace: () =>
     set({
@@ -369,6 +469,7 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       banners: [],
       highlightedRows: {},
       rowHighlights: {},
+      highlightsByTable: {},
       isRunning: false,
       isReplaying: false,
       hasReplayLog: false,
@@ -382,6 +483,12 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       lastQueryMs: null,
       snapshotHistory: [],
       historyIndex: -1,
+      discrepancies: [],
+      reconciliationSummary: null,
+      anomalySummary: null,
+      activeDiscrepancyFilter: 'all',
+      scrollToRowRequest: null,
+      recipeSqlSteps: [],
       tableError: null,
     }),
 
@@ -394,6 +501,113 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         [physicalTableName]: profile,
       },
     })),
+
+  setActiveDiscrepancyFilter: (activeDiscrepancyFilter) =>
+    set({ activeDiscrepancyFilter }),
+
+  addRecipeSqlStep: (label, sql) =>
+    set((state) => ({
+      recipeSqlSteps: [
+        ...state.recipeSqlSteps,
+        {
+          id: nextId('sql'),
+          label,
+          sql,
+          timestamp: nowTime(),
+        },
+      ],
+    })),
+
+  setTableHighlights: (tableName, highlights) =>
+    set((state) => ({
+      highlightsByTable: {
+        ...state.highlightsByTable,
+        [tableName]: highlights,
+      },
+      ...(state.activeTableName === tableName
+        ? { highlightedRows: highlights, rowHighlights: highlights }
+        : {}),
+    })),
+
+  registerMaterializedAuditTable: async (tableName, rowHighlights) => {
+    const allTables = await listTables()
+    const queryRes = await queryRows(tableName)
+    const v0: SnapshotEntry = {
+      version: 0,
+      tableName,
+      baseTable: tableName,
+      label: 'Reconciliation audit result',
+      timestamp: nowTime(),
+    }
+
+    set((state) => ({
+      loadedTables: allTables,
+      activeRowCountsByTable: {
+        ...state.activeRowCountsByTable,
+        [tableName]: queryRes.totalRows,
+      },
+      activeTableName: tableName,
+      activeSourceMode: 'duckdb',
+      gridColumns: queryRes.columns,
+      gridRows: queryRes.rows,
+      totalRowCount: queryRes.totalRows,
+      lastQueryMs: queryRes.durationMs,
+      snapshotsByTable: {
+        ...state.snapshotsByTable,
+        [tableName]: { entries: [v0], index: 0 },
+      },
+      snapshotHistory: [v0],
+      historyIndex: 0,
+      highlightsByTable: {
+        ...state.highlightsByTable,
+        [tableName]: rowHighlights,
+      },
+      highlightedRows: rowHighlights,
+      rowHighlights,
+    }))
+  },
+
+  jumpToGridRow: async (tableName, rowIndex) => {
+    const state = get()
+    if (
+      state.activeSourceMode !== 'duckdb' ||
+      state.activeTableName !== tableName
+    ) {
+      await get().selectTable(tableName)
+    }
+
+    const updated = get()
+    const existingHighlights = updated.highlightsByTable[tableName] ?? updated.rowHighlights
+    const nextHighlights: Record<number, RowHighlight> = {
+      ...existingHighlights,
+      ...(existingHighlights[rowIndex]
+        ? {}
+        : {
+            [rowIndex]: {
+              rowId: rowIndex,
+              color: 'amber',
+              reason: 'Selected audit discrepancy',
+            },
+          }),
+    }
+
+    set({
+      activeTab: 'grid',
+      highlightedRows: nextHighlights,
+      rowHighlights: nextHighlights,
+      highlightsByTable: {
+        ...updated.highlightsByTable,
+        [tableName]: nextHighlights,
+      },
+      scrollToRowRequest: {
+        tableName,
+        rowIndex,
+        token: Date.now(),
+      },
+    })
+  },
+
+  clearScrollToRowRequest: () => set({ scrollToRowRequest: null }),
 
   ensureEngineReady: async () => {
     if (get().engineStatus === 'ready') return
@@ -411,7 +625,6 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
 
   ingestFiles: async (files: File[]) => {
     if (files.length === 0) return
-    // Clear stale Phase 1 banners/mock data immediately when loading real files
     set({
       isLoadingFiles: true,
       tableError: null,
@@ -570,28 +783,31 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         index: 0,
       }
 
-      set((state) => ({
-        activeTableName: baseTableName,
-        activeSourceMode: 'duckdb',
-        activeRowCountsByTable: {
-          ...state.activeRowCountsByTable,
-          [baseTableName]: queryRes.totalRows,
-        },
-        gridColumns: queryRes.columns,
-        gridRows: queryRes.rows,
-        totalRowCount: queryRes.totalRows,
-        lastQueryMs: queryRes.durationMs,
-        snapshotsByTable: {
-          ...state.snapshotsByTable,
-          [baseTableName]: ensuredTrack,
-        },
-        snapshotHistory: ensuredTrack.entries,
-        historyIndex: ensuredTrack.index,
-        highlightedRows: {},
-        rowHighlights: {},
-        isLoadingFiles: false,
-        tableError: null,
-      }))
+      set((state) => {
+        const preservedHighlights = state.highlightsByTable[baseTableName] ?? {}
+        return {
+          activeTableName: baseTableName,
+          activeSourceMode: 'duckdb',
+          activeRowCountsByTable: {
+            ...state.activeRowCountsByTable,
+            [baseTableName]: queryRes.totalRows,
+          },
+          gridColumns: queryRes.columns,
+          gridRows: queryRes.rows,
+          totalRowCount: queryRes.totalRows,
+          lastQueryMs: queryRes.durationMs,
+          snapshotsByTable: {
+            ...state.snapshotsByTable,
+            [baseTableName]: ensuredTrack,
+          },
+          snapshotHistory: ensuredTrack.entries,
+          historyIndex: ensuredTrack.index,
+          highlightedRows: preservedHighlights,
+          rowHighlights: preservedHighlights,
+          isLoadingFiles: false,
+          tableError: null,
+        }
+      })
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : `Failed to query table "${baseTableName}"`
@@ -661,6 +877,10 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         },
         snapshotHistory: nextEntries,
         historyIndex: nextIndex,
+        highlightsByTable: {
+          ...prev.highlightsByTable,
+          [baseTable]: {},
+        },
         highlightedRows: {},
         rowHighlights: {},
         isLoadingFiles: false,

@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowUp, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import {
+  runLocalAnomalyAudit,
   runLocalDeduplicate,
   runLocalProfile,
+  runLocalReconcile,
   runLocalScrubPII,
   runSimulatedWorkflow,
   runUserInstruction,
@@ -38,9 +40,9 @@ function getStatusDotClass(status: AgentLogStatus): string {
 }
 
 const STARTER_PROMPTS = [
+  'Reconcile orders and payouts to find mismatches',
+  'Scan for statistical outliers and duplicate IDs',
   'Standardize mixed dates & trim spaces',
-  'Filter paid UPI orders above ₹5,000',
-  'Remove duplicate order_ids and clean city casing',
 ]
 
 export function AgentConsole() {
@@ -49,6 +51,7 @@ export function AgentConsole() {
   const isReplaying = useGridStore((s) => s.isReplaying)
   const isLoadingFiles = useGridStore((s) => s.isLoadingFiles)
   const activeSourceMode = useGridStore((s) => s.activeSourceMode)
+  const loadedTables = useGridStore((s) => s.loadedTables)
   const byokConfig = useGridStore((s) => s.byokConfig)
   const clearLogs = useGridStore((s) => s.clearLogs)
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
@@ -60,6 +63,10 @@ export function AgentConsole() {
   const byokReady = isBYOKConfigured(byokConfig)
   const busy = isRunning || isReplaying || isLoadingFiles
   const hasLocalTable = activeSourceMode === 'duckdb'
+  const sourceTableCount = loadedTables.filter(
+    (t) => t.name !== 'reconciliation_audit',
+  ).length
+  const canReconcile = sourceTableCount >= 2
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -141,8 +148,8 @@ export function AgentConsole() {
                 Local multi-agent timeline
               </p>
               <p className="text-[13px] leading-relaxed text-[#6E6E73]">
-                Profile schemas, scrub PII locally with zero API calls, or ask the Self-Healing
-                SQL Architect to transform your tables.
+                Profile schemas, scrub PII, reconcile tables, and audit statistical outliers
+                locally inside DuckDB-WASM.
               </p>
               <button
                 type="button"
@@ -271,6 +278,24 @@ export function AgentConsole() {
               >
                 Deduplicate
               </button>
+              <button
+                type="button"
+                onClick={() => void runLocalAnomalyAudit()}
+                disabled={busy}
+                className="cursor-pointer rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-45"
+              >
+                Scan Anomalies
+              </button>
+              {canReconcile && (
+                <button
+                  type="button"
+                  onClick={() => void runLocalReconcile()}
+                  disabled={busy}
+                  className="cursor-pointer rounded-full bg-[#0071E3]/10 px-3 py-1 text-[12px] font-medium text-[#0071E3] transition hover:bg-[#0071E3]/16 disabled:opacity-45"
+                >
+                  Reconcile Tables
+                </button>
+              )}
             </div>
 
             {prompt.length === 0 && (
@@ -294,8 +319,8 @@ export function AgentConsole() {
             placeholder={
               hasLocalTable
                 ? byokReady
-                  ? 'Describe a SQL transform…'
-                  : 'Ask SQL Architect (requires API key)…'
+                  ? 'Describe a SQL transform or audit…'
+                  : 'Ask to reconcile, audit anomalies, or connect key…'
                 : 'Ask GridPilot…'
             }
             className="w-full bg-transparent text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none disabled:opacity-50"

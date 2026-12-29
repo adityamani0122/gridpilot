@@ -35,6 +35,61 @@ export type HighlightColor = z.infer<typeof HighlightColorSchema>
 export const BannerLevelSchema = z.enum(['info', 'success', 'warning', 'error'])
 export type BannerLevel = z.infer<typeof BannerLevelSchema>
 
+export const DiscrepancyCategorySchema = z.enum([
+  'MISSING',
+  'VARIANCE',
+  'DUPLICATE',
+  'OUTLIER',
+])
+export type DiscrepancyCategory = z.infer<typeof DiscrepancyCategorySchema>
+
+export type DiscrepancyFilter = 'all' | 'missing' | 'variance' | 'duplicate' | 'outlier'
+
+export const DiscrepancyItemSchema = z.object({
+  id: z.string().min(1),
+  tableName: z.string().min(1),
+  rowIndex: z.number().int().min(1),
+  keyLabel: z.string().min(1),
+  category: DiscrepancyCategorySchema,
+  statusLabel: z.string().min(1),
+  severity: z.enum(['high', 'medium']),
+  leftAmount: z.number().nullable().optional(),
+  rightAmount: z.number().nullable().optional(),
+  variance: z.number().nullable().optional(),
+  currency: z.enum(['INR', 'USD']).nullable().optional(),
+  metricLabel: z.string().optional(),
+  reason: z.string().min(1),
+})
+export type DiscrepancyItem = z.infer<typeof DiscrepancyItemSchema>
+
+export const ReconciliationSummaryOpSchema = z.object({
+  leftTable: z.string(),
+  rightTable: z.string(),
+  resultTableName: z.string(),
+  joinKey: z.string(),
+  totalRows: z.number(),
+  matchedCount: z.number(),
+  matchRatePct: z.number(),
+  missingCount: z.number(),
+  orphanCount: z.number(),
+  varianceCount: z.number(),
+  duplicatePayoutCount: z.number(),
+  totalLeftAmount: z.number(),
+  totalRightAmount: z.number(),
+  netVarianceAmount: z.number(),
+  currency: z.enum(['INR', 'USD']).nullable(),
+  durationMs: z.number(),
+})
+
+export const AnomalySummaryOpSchema = z.object({
+  tableName: z.string(),
+  scannedRows: z.number(),
+  outlierCount: z.number(),
+  duplicateIdCount: z.number(),
+  columnsScanned: z.array(z.string()),
+  durationMs: z.number(),
+})
+
 export const SetActiveTabOpSchema = z.object({
   type: z.literal('setActiveTab'),
   tab: WorkspaceTabSchema,
@@ -55,6 +110,7 @@ export const HighlightRowsOpSchema = z.object({
   rowIds: z.array(z.number().int()),
   color: HighlightColorSchema,
   reason: z.string().min(1),
+  tableName: z.string().optional(),
 })
 
 export const AddBannerAlertOpSchema = z.object({
@@ -70,12 +126,21 @@ export const SetMockPreviewDataOpSchema = z.object({
   tableName: z.string().min(1),
 })
 
+export const SetDiscrepancyReportOpSchema = z.object({
+  type: z.literal('setDiscrepancyReport'),
+  mode: z.enum(['replace', 'merge']),
+  discrepancies: z.array(DiscrepancyItemSchema),
+  reconciliationSummary: ReconciliationSummaryOpSchema.nullable().optional(),
+  anomalySummary: AnomalySummaryOpSchema.nullable().optional(),
+})
+
 export const UIOpSchema = z.discriminatedUnion('type', [
   SetActiveTabOpSchema,
   AddAgentLogOpSchema,
   HighlightRowsOpSchema,
   AddBannerAlertOpSchema,
   SetMockPreviewDataOpSchema,
+  SetDiscrepancyReportOpSchema,
 ])
 
 export type UIOp = z.infer<typeof UIOpSchema>

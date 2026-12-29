@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -43,11 +44,13 @@ import {
 import type { ColumnMeta } from '../engine/duckdbClient'
 import {
   runLocalDeduplicate,
+  runLocalReconcile,
   runLocalScrubPII,
   runSimulatedWorkflow,
 } from '../runtime/agentRuntime'
 import {
   getRecordedEventLog,
+  type DiscrepancyFilter,
   type HighlightColor,
   type RowHighlight,
   type WorkspaceTab,
@@ -65,6 +68,14 @@ const TABS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'discrepancies', label: 'Discrepancies' },
   { id: 'charts', label: 'Charts' },
   { id: 'recipe', label: 'Recipe' },
+]
+
+const DISCREPANCY_FILTERS: Array<{ id: DiscrepancyFilter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'missing', label: 'Missing' },
+  { id: 'variance', label: 'Variance' },
+  { id: 'duplicate', label: 'Duplicates' },
+  { id: 'outlier', label: 'Outliers' },
 ]
 
 const COLUMN_LABELS: Record<string, string> = {
@@ -88,6 +99,12 @@ const COLUMN_LABELS: Record<string, string> = {
   settled_amount_inr: 'Settled (INR)',
   gateway_fee_inr: 'Fee (INR)',
   settlement_status: 'Settlement Status',
+  left_amount: 'Expected',
+  right_amount: 'Settled',
+  fee_amount: 'Fee',
+  variance_amount: 'Variance',
+  reconcile_status: 'Audit Status',
+  audit_reason: 'Audit Reason',
   status: 'Status',
 }
 
@@ -100,8 +117,11 @@ function formatColumnLabel(col: string): string {
 
 function formatStatusLabel(value: unknown): string {
   const str = String(value ?? '')
-  if (str === 'reconciled') return 'Reconciled'
-  if (str === 'fx_variance') return 'FX Variance'
+  if (str === 'reconciled' || str === 'MATCHED') return 'Matched'
+  if (str === 'fx_variance' || str === 'AMOUNT_VARIANCE') return 'Amount Variance'
+  if (str === 'MISSING_IN_PAYOUTS') return 'Missing Payout'
+  if (str === 'ORPHAN_IN_PAYOUTS') return 'Orphan Payout'
+  if (str === 'DUPLICATE_PAYOUT') return 'Duplicate Payout'
   if (str === 'anomaly_duplicate') return 'Duplicate'
   if (str === 'pending') return 'Pending'
   return str
@@ -120,9 +140,21 @@ function getRowSurfaceStyle(color?: HighlightColor): string {
   }
 }
 
-function isCurrencyColumn(colName: string): 'usd' | 'inr' | null {
+function isCurrencyColumn(
+  colName: string,
+  fallbackCurrency?: 'INR' | 'USD' | null,
+): 'usd' | 'inr' | null {
   if (colName.endsWith('_usd')) return 'usd'
   if (colName.endsWith('_inr')) return 'inr'
+  if (
+    colName === 'left_amount' ||
+    colName === 'right_amount' ||
+    colName === 'fee_amount' ||
+    colName === 'variance_amount'
+  ) {
+    if (fallbackCurrency === 'INR') return 'inr'
+    if (fallbackCurrency === 'USD') return 'usd'
+  }
   return null
 }
 
@@ -130,17 +162,31 @@ function isNumericDuckType(type: string): boolean {
   return /INT|DOUBLE|FLOAT|DECIMAL|NUMERIC|BIGINT|REAL/i.test(type)
 }
 
-function formatCellValue(column: string, value: unknown): string {
+function formatMoney(
+  value: number | null | undefined,
+  currency?: 'INR' | 'USD' | null,
+): string {
   if (value === null || value === undefined) return '—'
-  if (column === 'status') return formatStatusLabel(value)
-  const currency = isCurrencyColumn(column)
+  const sign = value < 0 ? '-' : ''
+  const symbol = currency === 'INR' ? '₹' : currency === 'USD' ? '$' : ''
+  return `${sign}${symbol}${Math.abs(value).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`
+}
+
+function formatCellValue(
+  column: string,
+  value: unknown,
+  fallbackCurrency?: 'INR' | 'USD' | null,
+): string {
+  if (value === null || value === undefined) return '—'
+  if (column === 'status' || column === 'reconcile_status') {
+    return formatStatusLabel(value)
+  }
+  const currency = isCurrencyColumn(column, fallbackCurrency)
   if (typeof value === 'number' && currency) {
-    const sign = value < 0 ? '-' : ''
-    const symbol = currency === 'inr' ? '₹' : '$'
-    return `${sign}${symbol}${Math.abs(value).toLocaleString('en-US', {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`
+    return formatMoney(value, currency === 'inr' ? 'INR' : 'USD')
   }
   if (typeof value === 'number') {
     return Number.isInteger(value)
@@ -153,27 +199,38 @@ function formatCellValue(column: string, value: unknown): string {
 function estimateColumnWidth(col: ColumnMeta): number {
   const lower = col.name.toLowerCase()
   if (lower === 'row_id') return 64
+  if (lower === 'audit_reason') return 310
   if (lower.includes('email')) return 225
   if (lower.includes('phone') || lower.includes('utr')) return 175
   if (lower.includes('name')) return 165
   if (lower.includes('date')) return 130
-  if (lower.includes('status') || lower.includes('method')) return 130
-  if (lower.includes('amount') || lower.includes('usd') || lower.includes('fee')) return 148
+  if (lower.includes('status') || lower.includes('method')) return 145
+  if (lower.includes('amount') || lower.includes('usd') || lower.includes('fee')) return 142
   return 145
 }
 
 interface VirtualizedTableProps {
+  tableName: string
   columns: ColumnMeta[]
   rows: Array<Record<string, unknown>>
   rowHighlights: Record<number, RowHighlight>
   showAuditColumn: boolean
+  fallbackCurrency: 'INR' | 'USD' | null
+  scrollTargetRowIndex: number | null
+  scrollTargetToken: number
+  onScrollComplete: () => void
 }
 
 function VirtualizedTableView({
+  tableName,
   columns,
   rows,
   rowHighlights,
   showAuditColumn,
+  fallbackCurrency,
+  scrollTargetRowIndex,
+  scrollTargetToken,
+  onScrollComplete,
 }: VirtualizedTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const [sorting, setSorting] = useState<SortingState>([])
@@ -208,10 +265,38 @@ function VirtualizedTableView({
     overscan: 14,
   })
 
+  // Imperatively scroll virtualizer when user clicks "Inspect Row →" from Discrepancies
+  useEffect(() => {
+    if (!scrollTargetRowIndex || scrollTargetToken === 0 || tableRows.length === 0) {
+      return
+    }
+    const matchedIdx = tableRows.findIndex((r) => {
+      const id =
+        typeof r.original.row_id === 'number' ? r.original.row_id : r.index + 1
+      return id === scrollTargetRowIndex
+    })
+    const targetIdx =
+      matchedIdx >= 0
+        ? matchedIdx
+        : Math.max(0, Math.min(tableRows.length - 1, scrollTargetRowIndex - 1))
+
+    rowVirtualizer.scrollToIndex(targetIdx, { align: 'center' })
+    onScrollComplete()
+  }, [
+    tableName,
+    scrollTargetRowIndex,
+    scrollTargetToken,
+    tableRows,
+    rowVirtualizer,
+    onScrollComplete,
+  ])
+
   const virtualItems = rowVirtualizer.getVirtualItems()
+  const hasNativeAuditReason = columns.some((c) => c.name === 'audit_reason')
+  const renderExtraAuditColumn = showAuditColumn && !hasNativeAuditReason
   const totalWidth =
     columns.reduce((acc, col) => acc + estimateColumnWidth(col), 0) +
-    (showAuditColumn ? 280 : 0)
+    (renderExtraAuditColumn ? 280 : 0)
 
   return (
     <div
@@ -227,10 +312,12 @@ function VirtualizedTableView({
               const colMeta = columns.find((c) => c.name === header.id)
               const width = colMeta ? estimateColumnWidth(colMeta) : 145
               const isNum = colMeta
-                ? isNumericDuckType(colMeta.type) || isCurrencyColumn(colMeta.name) !== null
+                ? isNumericDuckType(colMeta.type) ||
+                  isCurrencyColumn(colMeta.name, fallbackCurrency) !== null
                 : false
               const sortDir = header.column.getIsSorted()
-              const isLast = !showAuditColumn && idx === headerGroup.headers.length - 1
+              const isLast =
+                !renderExtraAuditColumn && idx === headerGroup.headers.length - 1
 
               return (
                 <button
@@ -265,7 +352,7 @@ function VirtualizedTableView({
             }),
           )}
 
-          {showAuditColumn && (
+          {renderExtraAuditColumn && (
             <div
               style={{ width: '280px', flex: '1.2 0 280px' }}
               className="flex flex-col justify-center py-2.5 pr-6 pl-4 text-left"
@@ -294,6 +381,7 @@ function VirtualizedTableView({
             return (
               <div
                 key={row.id}
+                data-row-id={rowId}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -315,8 +403,10 @@ function VirtualizedTableView({
                   const isNum =
                     typeof rawVal === 'number' ||
                     (colMeta ? isNumericDuckType(colMeta.type) : false)
-                  const isAmt = isCurrencyColumn(colId) !== null
-                  const isLast = !showAuditColumn && idx === cells.length - 1
+                  const isAmt = isCurrencyColumn(colId, fallbackCurrency) !== null
+                  const isLast = !renderExtraAuditColumn && idx === cells.length - 1
+                  const isMatchedStatus =
+                    colId === 'reconcile_status' && String(rawVal) === 'MATCHED'
 
                   return (
                     <div
@@ -332,14 +422,15 @@ function VirtualizedTableView({
                         colId === 'tx_id' || colId === 'order_id' || colId === 'payout_id'
                           ? 'font-medium'
                           : '',
+                        isMatchedStatus ? 'font-medium text-[#027A48]' : '',
                       ].join(' ')}
                     >
-                      {formatCellValue(colId, rawVal)}
+                      {formatCellValue(colId, rawVal, fallbackCurrency)}
                     </div>
                   )
                 })}
 
-                {showAuditColumn && (
+                {renderExtraAuditColumn && (
                   <div
                     style={{ width: '280px', flex: '1.2 0 280px' }}
                     className="truncate py-2.5 pr-6 pl-4 text-[12.5px]"
@@ -385,6 +476,16 @@ export function DataGrid() {
   const snapshotHistory = useGridStore((s) => s.snapshotHistory)
   const historyIndex = useGridStore((s) => s.historyIndex)
 
+  const discrepancies = useGridStore((s) => s.discrepancies)
+  const reconciliationSummary = useGridStore((s) => s.reconciliationSummary)
+  const anomalySummary = useGridStore((s) => s.anomalySummary)
+  const activeDiscrepancyFilter = useGridStore((s) => s.activeDiscrepancyFilter)
+  const setActiveDiscrepancyFilter = useGridStore((s) => s.setActiveDiscrepancyFilter)
+  const scrollToRowRequest = useGridStore((s) => s.scrollToRowRequest)
+  const clearScrollToRowRequest = useGridStore((s) => s.clearScrollToRowRequest)
+  const jumpToGridRow = useGridStore((s) => s.jumpToGridRow)
+  const recipeSqlSteps = useGridStore((s) => s.recipeSqlSteps)
+
   const ingestFiles = useGridStore((s) => s.ingestFiles)
   const loadBundledDemoFiles = useGridStore((s) => s.loadBundledDemoFiles)
   const selectTable = useGridStore((s) => s.selectTable)
@@ -418,7 +519,6 @@ export function DataGrid() {
       ? currentSnapshot?.tableName ?? activeTableName
       : ''
 
-  // Auto-sync SQL bar default query whenever active table or snapshot changes (no useEffect setState)
   const defaultSqlForActive = activePhysicalTable
     ? `SELECT DISTINCT * FROM "${activePhysicalTable}"`
     : ''
@@ -458,19 +558,53 @@ export function DataGrid() {
     return items
   }, [activeProfile])
 
-  const discrepancyRows = useMemo(() => {
+  // Fallback mock discrepancies for Phase 1 Demo Run
+  const mockDiscrepancyRows = useMemo(() => {
+    if (activeSourceMode !== 'mock') return []
     return gridRows.filter((row, index) => {
       const id = typeof row.row_id === 'number' ? row.row_id : index + 1
       const hl = rowHighlights[id]
       return hl?.color === 'red' || hl?.color === 'amber'
     })
-  }, [gridRows, rowHighlights])
+  }, [activeSourceMode, gridRows, rowHighlights])
+
+  const hasRealDiscrepancyData =
+    discrepancies.length > 0 ||
+    reconciliationSummary !== null ||
+    anomalySummary !== null
+
+  const filteredDiscrepancies = useMemo(() => {
+    if (activeDiscrepancyFilter === 'all') return discrepancies
+    const targetCategory = activeDiscrepancyFilter.toUpperCase()
+    return discrepancies.filter((item) => item.category === targetCategory)
+  }, [discrepancies, activeDiscrepancyFilter])
+
+  const discrepancyTabBadge = hasRealDiscrepancyData
+    ? discrepancies.length
+    : mockDiscrepancyRows.length
+
+  const filterCounts = useMemo(() => {
+    const counts: Record<DiscrepancyFilter, number> = {
+      all: discrepancies.length,
+      missing: 0,
+      variance: 0,
+      duplicate: 0,
+      outlier: 0,
+    }
+    for (const d of discrepancies) {
+      if (d.category === 'MISSING') counts.missing += 1
+      else if (d.category === 'VARIANCE') counts.variance += 1
+      else if (d.category === 'DUPLICATE') counts.duplicate += 1
+      else if (d.category === 'OUTLIER') counts.outlier += 1
+    }
+    return counts
+  }, [discrepancies])
 
   const chartMeta = useMemo(() => {
     if (gridRows.length === 0) return { label: 'Value', data: [] }
 
-    const hasVariance = gridColumns.some((c) => c.name === 'variance_usd')
-    if (hasVariance) {
+    const hasVarianceUsd = gridColumns.some((c) => c.name === 'variance_usd')
+    if (hasVarianceUsd) {
       return {
         label: 'Abs Variance ($)',
         data: gridRows.slice(0, 20).map((row, index) => {
@@ -491,10 +625,34 @@ export function DataGrid() {
       }
     }
 
+    const hasAuditVariance = gridColumns.some((c) => c.name === 'variance_amount')
+    if (hasAuditVariance) {
+      const flagged = gridRows
+        .filter((r) => String(r.reconcile_status ?? '') !== 'MATCHED')
+        .slice(0, 16)
+      const labelCol =
+        gridColumns.find((c) => c.name !== 'row_id' && !isNumericDuckType(c.type)) ??
+        gridColumns[1]
+      return {
+        label: 'Abs Variance',
+        data: flagged.map((row, idx) => {
+          const status = String(row.reconcile_status ?? '')
+          return {
+            name: String(row[labelCol?.name ?? 'row_id'] ?? `#${idx + 1}`).slice(0, 12),
+            value: Math.abs(Number(row.variance_amount ?? 0)),
+            fill: status === 'AMOUNT_VARIANCE' ? '#D97706' : '#D92D20',
+          }
+        }),
+      }
+    }
+
     const numericCol = gridColumns.find(
-      (c) => isCurrencyColumn(c.name) !== null || isNumericDuckType(c.type),
+      (c) =>
+        isCurrencyColumn(c.name, reconciliationSummary?.currency) !== null ||
+        (isNumericDuckType(c.type) && c.name !== 'row_id'),
     )
-    const labelCol = gridColumns.find((c) => !isNumericDuckType(c.type)) ?? gridColumns[0]
+    const labelCol =
+      gridColumns.find((c) => !isNumericDuckType(c.type)) ?? gridColumns[0]
     if (!numericCol || !labelCol) return { label: 'Value', data: [] }
 
     return {
@@ -505,35 +663,41 @@ export function DataGrid() {
         fill: '#0071E3',
       })),
     }
-  }, [gridRows, gridColumns, rowHighlights])
+  }, [gridRows, gridColumns, rowHighlights, reconciliationSummary])
 
   const recipeSql = useMemo(() => {
     const sqlSnapshots = snapshotHistory.filter((s) => Boolean(s.sql))
-    if (sqlSnapshots.length === 0) {
+    if (sqlSnapshots.length === 0 && recipeSqlSteps.length === 0) {
       return [
         `-- GridPilot Pro Reproducible DuckDB SQL Recipe`,
         `-- Table: ${activeTableName || 'none'}`,
-        `-- Run "Mask PII", "Deduplicate", or a natural-language SQL transform to record steps here.`,
+        `-- Run "Mask PII", "Deduplicate", "Reconcile Tables", or "Scan Anomalies" to record steps here.`,
       ].join('\n')
     }
 
     const header = [
       `-- GridPilot Pro Reproducible DuckDB SQL Recipe`,
-      `-- Base Table: ${activeTableName}`,
+      `-- Active Table: ${activeTableName}`,
       `-- Engine: DuckDB-WASM (Zero-Upload Local Execution)`,
       '',
     ]
 
-    const blocks = sqlSnapshots.map((snap, idx) => [
-      `-- Step ${idx + 1} (v${snap.version}) · ${snap.timestamp} · ${snap.label}`,
+    const snapBlocks = sqlSnapshots.map((snap, idx) => [
+      `-- Snapshot ${idx + 1} (v${snap.version}) · ${snap.timestamp} · ${snap.label}`,
       `CREATE OR REPLACE TABLE "${snap.tableName}" AS (`,
       `  ${snap.sql}`,
       `);`,
       '',
     ])
 
-    return [...header, ...blocks.flat()].join('\n')
-  }, [snapshotHistory, activeTableName])
+    const auditBlocks = recipeSqlSteps.map((step, idx) => [
+      `-- Audit Query ${idx + 1} · ${step.timestamp} · ${step.label}`,
+      step.sql,
+      '',
+    ])
+
+    return [...header, ...snapBlocks.flat(), ...auditBlocks.flat()].join('\n')
+  }, [snapshotHistory, recipeSqlSteps, activeTableName])
 
   const recipeJson = useMemo(() => {
     const recorded = getRecordedEventLog()
@@ -555,6 +719,8 @@ export function DataGrid() {
         tableName: activeTableName || 'none',
         engine: 'duckdb-wasm',
         privacy: { rawRowsUploaded: 0 },
+        reconciliationSummary,
+        anomalySummary,
         snapshots: snapshotHistory.map((s) => ({
           version: s.version,
           tableName: s.tableName,
@@ -562,13 +728,21 @@ export function DataGrid() {
           sql: s.sql ?? null,
           timestamp: s.timestamp,
         })),
+        auditSqlSteps: recipeSqlSteps,
         recordedOpCount: recorded.length,
         steps: toolSteps,
       },
       null,
       2,
     )
-  }, [agentLogs, activeTableName, snapshotHistory])
+  }, [
+    agentLogs,
+    activeTableName,
+    snapshotHistory,
+    recipeSqlSteps,
+    reconciliationSummary,
+    anomalySummary,
+  ])
 
   const latestBanner = banners.length > 0 ? banners[banners.length - 1] : null
 
@@ -616,6 +790,14 @@ export function DataGrid() {
   }
 
   const busy = isLoadingFiles || isRunning || isReplaying
+  const sourceTablesCount = loadedTables.filter(
+    (t) => t.name !== 'reconciliation_audit',
+  ).length
+
+  const totalAnomaliesAndDuplicates =
+    (reconciliationSummary?.duplicatePayoutCount ?? 0) +
+    (anomalySummary?.outlierCount ?? 0) +
+    (anomalySummary?.duplicateIdCount ?? 0)
 
   return (
     <section
@@ -666,8 +848,8 @@ export function DataGrid() {
             {TABS.map((tab) => {
               const isActive = activeTab === tab.id
               const count =
-                tab.id === 'discrepancies' && discrepancyRows.length > 0
-                  ? discrepancyRows.length
+                tab.id === 'discrepancies' && discrepancyTabBadge > 0
+                  ? discrepancyTabBadge
                   : null
 
               return (
@@ -803,7 +985,7 @@ export function DataGrid() {
 
         {/* Whisper-Quiet Local Profile Summary Strip */}
         <AnimatePresence initial={false}>
-          {activeProfile && (
+          {activeProfile && activeTab === 'grid' && (
             <motion.div
               key={activeProfile.physicalTableName}
               initial={{ opacity: 0, height: 0 }}
@@ -991,10 +1173,23 @@ export function DataGrid() {
                 <div className="flex min-h-0 flex-1 flex-col">
                   <VirtualizedTableView
                     key={`${activeTableName}_${currentSnapshot?.version ?? 'mock'}`}
+                    tableName={activeTableName}
                     columns={gridColumns}
                     rows={gridRows}
                     rowHighlights={rowHighlights}
                     showAuditColumn={hasAuditHighlights}
+                    fallbackCurrency={reconciliationSummary?.currency ?? null}
+                    scrollTargetRowIndex={
+                      scrollToRowRequest?.tableName === activeTableName
+                        ? scrollToRowRequest.rowIndex
+                        : null
+                    }
+                    scrollTargetToken={
+                      scrollToRowRequest?.tableName === activeTableName
+                        ? scrollToRowRequest.token
+                        : 0
+                    }
+                    onScrollComplete={clearScrollToRowRequest}
                   />
 
                   {/* Toggleable Local SQL Transform Bar */}
@@ -1074,70 +1269,286 @@ export function DataGrid() {
 
           {activeTab === 'discrepancies' && (
             <div className="flex flex-1 flex-col overflow-auto p-6">
-              <div className="mb-5 flex items-baseline justify-between">
-                <div>
-                  <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
-                    Reconciliation Discrepancies
-                  </h2>
-                  <p className="mt-0.5 text-[13px] text-[#6E6E73]">
-                    Settlement variances and statistical anomalies surfaced locally
-                  </p>
-                </div>
-                <span className="tabular-nums text-[13px] font-medium text-[#6E6E73]">
-                  {discrepancyRows.length} flagged
-                </span>
-              </div>
+              {hasRealDiscrepancyData ? (
+                <>
+                  {/* Apple-Style 4-Metric KPI Strip */}
+                  <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                    <div className="rounded-xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+                      <p className="text-[12px] font-medium text-[#6E6E73]">
+                        {reconciliationSummary ? 'Match Rate' : 'Rows Scanned'}
+                      </p>
+                      <p className="mt-1.5 tabular-nums text-[22px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                        {reconciliationSummary
+                          ? `${reconciliationSummary.matchRatePct}%`
+                          : (anomalySummary?.scannedRows ?? 0).toLocaleString()}
+                      </p>
+                      <p className="mt-1 tabular-nums text-[12px] text-[#86868B]">
+                        {reconciliationSummary
+                          ? `${reconciliationSummary.matchedCount.toLocaleString()} of ${reconciliationSummary.totalRows.toLocaleString()} matched`
+                          : `${anomalySummary?.columnsScanned.length ?? 0} numeric columns`}
+                      </p>
+                    </div>
 
-              {discrepancyRows.length === 0 ? (
-                <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[#F5F5F7]/70 px-6 py-12 text-center text-[13.5px] text-[#6E6E73]">
-                  No discrepancies flagged yet. Run Demo Run to inspect sample reconciliation
-                  findings, or proceed to Phase 4 for live multi-file reconciliation.
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {discrepancyRows.map((row, index) => {
-                    const id = typeof row.row_id === 'number' ? row.row_id : index + 1
-                    const hl = rowHighlights[id]
-                    if (!hl) return null
-                    const isRed = hl.color === 'red'
-                    return (
-                      <motion.div
-                        key={id}
-                        initial={{ opacity: 0, y: 6 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-                        className={[
-                          'rounded-xl p-4',
-                          isRed
-                            ? 'bg-[#FEF3F2] text-[#B42318]'
-                            : 'bg-[#FFFAEB] text-[#B54708]',
-                        ].join(' ')}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 text-[13.5px]">
-                            <span className="font-semibold">
-                              Row {id} · {String(row.tx_id ?? row.order_id ?? '')}
+                    <div className="rounded-xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+                      <p className="text-[12px] font-medium text-[#6E6E73]">
+                        Missing Payouts
+                      </p>
+                      <p className="mt-1.5 tabular-nums text-[22px] font-semibold tracking-[-0.02em] text-[#B42318]">
+                        {reconciliationSummary
+                          ? (
+                              reconciliationSummary.missingCount +
+                              reconciliationSummary.orphanCount
+                            ).toLocaleString()
+                          : '0'}
+                      </p>
+                      <p className="mt-1 text-[12px] text-[#86868B]">
+                        {reconciliationSummary
+                          ? `${reconciliationSummary.missingCount} missing · ${reconciliationSummary.orphanCount} orphan`
+                          : 'Run reconciliation'}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+                      <p className="text-[12px] font-medium text-[#6E6E73]">
+                        Amount Variances
+                      </p>
+                      <p className="mt-1.5 tabular-nums text-[22px] font-semibold tracking-[-0.02em] text-[#B54708]">
+                        {(reconciliationSummary?.varianceCount ?? 0).toLocaleString()}
+                      </p>
+                      <p className="mt-1 tabular-nums text-[12px] text-[#86868B]">
+                        {reconciliationSummary
+                          ? `Net ${formatMoney(reconciliationSummary.netVarianceAmount, reconciliationSummary.currency)}`
+                          : 'Tolerance ±1.00'}
+                      </p>
+                    </div>
+
+                    <div className="rounded-xl border border-black/[0.06] bg-white p-4 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
+                      <p className="text-[12px] font-medium text-[#6E6E73]">
+                        Anomalies / Duplicates
+                      </p>
+                      <p className="mt-1.5 tabular-nums text-[22px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                        {totalAnomaliesAndDuplicates.toLocaleString()}
+                      </p>
+                      <p className="mt-1 tabular-nums text-[12px] text-[#86868B]">
+                        {`${anomalySummary?.outlierCount ?? 0} outliers · ${(reconciliationSummary?.duplicatePayoutCount ?? 0) + (anomalySummary?.duplicateIdCount ?? 0)} duplicates`}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Quiet Filter Pills */}
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {DISCREPANCY_FILTERS.map((f) => {
+                        const active = activeDiscrepancyFilter === f.id
+                        const count = filterCounts[f.id]
+                        return (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setActiveDiscrepancyFilter(f.id)}
+                            className={[
+                              'inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] font-medium transition',
+                              active
+                                ? 'bg-[#1D1D1F] text-white'
+                                : 'bg-[#F5F5F7] text-[#6E6E73] hover:bg-[#EBEBF0] hover:text-[#1D1D1F]',
+                            ].join(' ')}
+                          >
+                            <span>{f.label}</span>
+                            <span
+                              className={`tabular-nums text-[11.5px] ${
+                                active ? 'text-white/75' : 'text-[#86868B]'
+                              }`}
+                            >
+                              {count}
                             </span>
-                            <span className="opacity-70">{String(row.merchant ?? '')}</span>
-                          </div>
-                          <span className="tabular-nums text-[13.5px] font-semibold">
-                            {formatCellValue('variance_usd', row.variance_usd)}
-                          </span>
-                        </div>
+                          </button>
+                        )
+                      })}
+                    </div>
 
-                        <p className="mt-1.5 text-[13px] leading-relaxed opacity-90">
-                          {hl.reason}
+                    <span className="tabular-nums text-[12px] text-[#86868B]">
+                      Showing {filteredDiscrepancies.length} of {discrepancies.length}
+                    </span>
+                  </div>
+
+                  {/* Discrepancy Rows */}
+                  {filteredDiscrepancies.length === 0 ? (
+                    <div className="flex flex-1 items-center justify-center rounded-xl bg-[#F5F5F7]/70 p-8 text-[13.5px] text-[#6E6E73]">
+                      No items match this filter.
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {filteredDiscrepancies.map((item) => {
+                        const isHigh = item.severity === 'high'
+                        return (
+                          <motion.div
+                            key={item.id}
+                            initial={{ opacity: 0, y: 4 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                            className="rounded-xl border border-black/[0.06] bg-white p-4 transition hover:border-black/[0.1]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2.5">
+                                <span className="text-[13.5px] font-semibold text-[#1D1D1F]">
+                                  {item.keyLabel}
+                                </span>
+                                <span
+                                  className={[
+                                    'rounded-full px-2.5 py-0.5 text-[11.5px] font-medium',
+                                    isHigh
+                                      ? 'bg-[#FEF3F2] text-[#B42318]'
+                                      : 'bg-[#FFFAEB] text-[#B54708]',
+                                  ].join(' ')}
+                                >
+                                  {item.statusLabel}
+                                </span>
+                                <span className="font-mono text-[11.5px] text-[#86868B]">
+                                  {item.tableName} · Row {item.rowIndex}
+                                </span>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void jumpToGridRow(item.tableName, item.rowIndex)
+                                }
+                                className="cursor-pointer text-[12.5px] font-medium text-[#0071E3] transition hover:underline"
+                              >
+                                Inspect Row →
+                              </button>
+                            </div>
+
+                            <p className="mt-1.5 text-[13px] leading-relaxed text-[#424245]">
+                              {item.reason}
+                            </p>
+
+                            <div className="mt-2.5 flex flex-wrap items-center gap-5 tabular-nums text-[12px] text-[#6E6E73]">
+                              {item.leftAmount !== null && item.leftAmount !== undefined && (
+                                <span>
+                                  Expected:{' '}
+                                  <strong className="font-medium text-[#1D1D1F]">
+                                    {formatMoney(item.leftAmount, item.currency)}
+                                  </strong>
+                                </span>
+                              )}
+                              {item.rightAmount !== null && item.rightAmount !== undefined && (
+                                <span>
+                                  Settled:{' '}
+                                  <strong className="font-medium text-[#1D1D1F]">
+                                    {formatMoney(item.rightAmount, item.currency)}
+                                  </strong>
+                                </span>
+                              )}
+                              {item.variance !== null && item.variance !== undefined && (
+                                <span>
+                                  Variance:{' '}
+                                  <strong
+                                    className={`font-semibold ${
+                                      isHigh ? 'text-[#B42318]' : 'text-[#B54708]'
+                                    }`}
+                                  >
+                                    {item.variance > 0 ? '+' : ''}
+                                    {formatMoney(item.variance, item.currency)}
+                                  </strong>
+                                </span>
+                              )}
+                              {item.metricLabel && (
+                                <span className="font-mono text-[11.5px] text-[#6E6E73]">
+                                  {item.metricLabel}
+                                </span>
+                              )}
+                            </div>
+                          </motion.div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="mb-5 flex items-baseline justify-between">
+                    <div>
+                      <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+                        Reconciliation Discrepancies
+                      </h2>
+                      <p className="mt-0.5 text-[13px] text-[#6E6E73]">
+                        Settlement variances and statistical anomalies surfaced locally
+                      </p>
+                    </div>
+                    <span className="tabular-nums text-[13px] font-medium text-[#6E6E73]">
+                      {mockDiscrepancyRows.length} flagged
+                    </span>
+                  </div>
+
+                  {mockDiscrepancyRows.length === 0 ? (
+                    <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[#F5F5F7]/70 px-6 py-12 text-center">
+                      <p className="text-[13.5px] text-[#6E6E73]">
+                        No discrepancies flagged yet.
+                      </p>
+                      {sourceTablesCount >= 2 ? (
+                        <button
+                          type="button"
+                          onClick={() => void runLocalReconcile()}
+                          disabled={busy}
+                          className="mt-3 cursor-pointer rounded-full bg-[#0071E3] px-4 py-1.5 text-[13px] font-medium text-white transition hover:bg-[#0077ED]"
+                        >
+                          Reconcile Loaded Tables
+                        </button>
+                      ) : (
+                        <p className="mt-1 text-[12.5px] text-[#86868B]">
+                          Load two local tables (or Sample Files) and click Reconcile Tables, or
+                          run Demo Run.
                         </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {mockDiscrepancyRows.map((row, index) => {
+                        const id = typeof row.row_id === 'number' ? row.row_id : index + 1
+                        const hl = rowHighlights[id]
+                        if (!hl) return null
+                        const isRed = hl.color === 'red'
+                        return (
+                          <motion.div
+                            key={id}
+                            initial={{ opacity: 0, y: 6 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+                            className={[
+                              'rounded-xl p-4',
+                              isRed
+                                ? 'bg-[#FEF3F2] text-[#B42318]'
+                                : 'bg-[#FFFAEB] text-[#B54708]',
+                            ].join(' ')}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 text-[13.5px]">
+                                <span className="font-semibold">
+                                  Row {id} · {String(row.tx_id ?? row.order_id ?? '')}
+                                </span>
+                                <span className="opacity-70">{String(row.merchant ?? '')}</span>
+                              </div>
+                              <span className="tabular-nums text-[13.5px] font-semibold">
+                                {formatCellValue('variance_usd', row.variance_usd)}
+                              </span>
+                            </div>
 
-                        <div className="mt-3 flex flex-wrap gap-5 tabular-nums text-[12px] opacity-75">
-                          <span>Ledger {formatCellValue('ledger_usd', row.ledger_usd)}</span>
-                          <span>Bank {formatCellValue('bank_usd', row.bank_usd)}</span>
-                          <span>{String(row.customer_email ?? '—')}</span>
-                        </div>
-                      </motion.div>
-                    )
-                  })}
-                </div>
+                            <p className="mt-1.5 text-[13px] leading-relaxed opacity-90">
+                              {hl.reason}
+                            </p>
+
+                            <div className="mt-3 flex flex-wrap gap-5 tabular-nums text-[12px] opacity-75">
+                              <span>Ledger {formatCellValue('ledger_usd', row.ledger_usd)}</span>
+                              <span>Bank {formatCellValue('bank_usd', row.bank_usd)}</span>
+                              <span>{String(row.customer_email ?? '—')}</span>
+                            </div>
+                          </motion.div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}
@@ -1215,7 +1626,7 @@ export function DataGrid() {
                     Audit Recipe
                   </h2>
                   <p className="mt-0.5 text-[13px] text-[#6E6E73]">
-                    Reproducible DuckDB SQL snapshots &amp; structured JSON log
+                    Reproducible DuckDB SQL snapshots, reconciliation &amp; audit queries
                   </p>
                 </div>
 
