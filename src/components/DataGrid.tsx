@@ -41,7 +41,11 @@ import {
   YAxis,
 } from 'recharts'
 import type { ColumnMeta } from '../engine/duckdbClient'
-import { runSimulatedWorkflow } from '../runtime/agentRuntime'
+import {
+  runLocalDeduplicate,
+  runLocalScrubPII,
+  runSimulatedWorkflow,
+} from '../runtime/agentRuntime'
 import {
   getRecordedEventLog,
   type HighlightColor,
@@ -154,7 +158,7 @@ function estimateColumnWidth(col: ColumnMeta): number {
   if (lower.includes('name')) return 165
   if (lower.includes('date')) return 130
   if (lower.includes('status') || lower.includes('method')) return 130
-  if (lower.includes('amount') || lower.includes('usd') || lower.includes('fee')) return 138
+  if (lower.includes('amount') || lower.includes('usd') || lower.includes('fee')) return 148
   return 145
 }
 
@@ -174,17 +178,14 @@ function VirtualizedTableView({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const [sorting, setSorting] = useState<SortingState>([])
 
-  const columnDefs = useMemo<Array<ColumnDef<typeof TABLE_FEATURES, Record<string, unknown>, unknown>>>(
+  const columnDefs = useMemo<
+    Array<ColumnDef<typeof TABLE_FEATURES, Record<string, unknown>, unknown>>
+  >(
     () =>
       columns.map((col) => ({
         id: col.name,
         accessorFn: (row) => row[col.name],
         header: () => formatColumnLabel(col.name),
-        meta: {
-          sqlType: col.type,
-          width: estimateColumnWidth(col),
-          isNumeric: isNumericDuckType(col.type) || isCurrencyColumn(col.name) !== null,
-        },
       })),
     [columns],
   )
@@ -222,13 +223,14 @@ function VirtualizedTableView({
         {/* Sticky Column Header */}
         <div className="sticky top-0 z-10 flex border-b border-black/[0.06] bg-[#F9F9FB]">
           {table.getHeaderGroups().map((headerGroup) =>
-            headerGroup.headers.map((header) => {
+            headerGroup.headers.map((header, idx) => {
               const colMeta = columns.find((c) => c.name === header.id)
               const width = colMeta ? estimateColumnWidth(colMeta) : 145
               const isNum = colMeta
                 ? isNumericDuckType(colMeta.type) || isCurrencyColumn(colMeta.name) !== null
                 : false
               const sortDir = header.column.getIsSorted()
+              const isLast = !showAuditColumn && idx === headerGroup.headers.length - 1
 
               return (
                 <button
@@ -237,7 +239,8 @@ function VirtualizedTableView({
                   onClick={header.column.getToggleSortingHandler()}
                   style={{ width: `${width}px`, flex: `1 0 ${width}px` }}
                   className={[
-                    'group flex cursor-pointer flex-col justify-center px-4 py-2.5 text-left transition hover:bg-black/[0.025]',
+                    'group flex cursor-pointer flex-col justify-center py-2.5 pl-4 text-left transition hover:bg-black/[0.025]',
+                    isLast ? 'pr-6' : 'pr-4',
                     isNum ? 'items-end text-right' : 'items-start text-left',
                   ].join(' ')}
                 >
@@ -265,7 +268,7 @@ function VirtualizedTableView({
           {showAuditColumn && (
             <div
               style={{ width: '280px', flex: '1.2 0 280px' }}
-              className="flex flex-col justify-center px-4 py-2.5 text-left"
+              className="flex flex-col justify-center py-2.5 pr-6 pl-4 text-left"
             >
               <span className="text-[12px] font-medium text-[#6E6E73]">Audit Note</span>
               <span className="mt-0.5 font-mono text-[10px] text-[#86868B]">SIGNAL</span>
@@ -286,6 +289,7 @@ function VirtualizedTableView({
                 ? original.row_id
                 : row.index + 1
             const highlight = rowHighlights[rowId]
+            const cells = row.getAllCells()
 
             return (
               <div
@@ -303,7 +307,7 @@ function VirtualizedTableView({
                   getRowSurfaceStyle(highlight?.color),
                 ].join(' ')}
               >
-                {row.getAllCells().map((cell) => {
+                {cells.map((cell, idx) => {
                   const colId = cell.column.id
                   const colMeta = columns.find((c) => c.name === colId)
                   const width = colMeta ? estimateColumnWidth(colMeta) : 145
@@ -312,6 +316,7 @@ function VirtualizedTableView({
                     typeof rawVal === 'number' ||
                     (colMeta ? isNumericDuckType(colMeta.type) : false)
                   const isAmt = isCurrencyColumn(colId) !== null
+                  const isLast = !showAuditColumn && idx === cells.length - 1
 
                   return (
                     <div
@@ -319,7 +324,8 @@ function VirtualizedTableView({
                       style={{ width: `${width}px`, flex: `1 0 ${width}px` }}
                       title={rawVal !== null && rawVal !== undefined ? String(rawVal) : ''}
                       className={[
-                        'truncate px-4 py-2.5',
+                        'truncate py-2.5 pl-4',
+                        isLast ? 'pr-6' : 'pr-4',
                         isNum ? 'tabular-nums text-right' : 'text-left',
                         isAmt ? 'font-medium' : '',
                         colId === 'row_id' ? 'text-[#86868B]' : '',
@@ -336,7 +342,7 @@ function VirtualizedTableView({
                 {showAuditColumn && (
                   <div
                     style={{ width: '280px', flex: '1.2 0 280px' }}
-                    className="truncate px-4 py-2.5 text-[12.5px]"
+                    className="truncate py-2.5 pr-6 pl-4 text-[12.5px]"
                     title={highlight?.reason ?? ''}
                   >
                     {highlight ? (
@@ -361,6 +367,8 @@ export function DataGrid() {
   const activeTableName = useGridStore((s) => s.activeTableName)
   const activeSourceMode = useGridStore((s) => s.activeSourceMode)
   const loadedTables = useGridStore((s) => s.loadedTables)
+  const activeRowCountsByTable = useGridStore((s) => s.activeRowCountsByTable)
+  const profilesByTable = useGridStore((s) => s.profilesByTable)
   const gridColumns = useGridStore((s) => s.gridColumns)
   const gridRows = useGridStore((s) => s.gridRows)
   const totalRowCount = useGridStore((s) => s.totalRowCount)
@@ -387,8 +395,12 @@ export function DataGrid() {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [copiedRecipe, setCopiedRecipe] = useState(false)
+  const [recipeMode, setRecipeMode] = useState<'sql' | 'json'>('sql')
   const [sqlBarOpen, setSqlBarOpen] = useState(false)
-  const [sqlDraft, setSqlDraft] = useState('')
+  const [sqlDraftState, setSqlDraftState] = useState<{
+    tableKey: string
+    value: string
+  }>({ tableKey: '', value: '' })
 
   const hasAuditHighlights = Object.keys(rowHighlights).length > 0
   const canUndo = activeSourceMode === 'duckdb' && historyIndex > 0
@@ -400,6 +412,51 @@ export function DataGrid() {
     activeSourceMode === 'duckdb' && historyIndex >= 0
       ? snapshotHistory[historyIndex]
       : null
+
+  const activePhysicalTable =
+    activeSourceMode === 'duckdb'
+      ? currentSnapshot?.tableName ?? activeTableName
+      : ''
+
+  // Auto-sync SQL bar default query whenever active table or snapshot changes (no useEffect setState)
+  const defaultSqlForActive = activePhysicalTable
+    ? `SELECT DISTINCT * FROM "${activePhysicalTable}"`
+    : ''
+  const sqlDraft =
+    sqlDraftState.tableKey === activePhysicalTable
+      ? sqlDraftState.value
+      : defaultSqlForActive
+
+  const activeProfile =
+    activeSourceMode === 'duckdb' && activePhysicalTable
+      ? profilesByTable[activePhysicalTable] ?? null
+      : null
+
+  const profileSummaryItems = useMemo(() => {
+    if (!activeProfile) return []
+    const items: string[] = []
+    if (activeProfile.piiColumns.length > 0) {
+      items.push(
+        `${activeProfile.piiColumns.length} PII column${activeProfile.piiColumns.length === 1 ? '' : 's'}`,
+      )
+    }
+    const totalDupIds = activeProfile.duplicateIdColumns.reduce(
+      (sum, d) => sum + d.duplicateCount,
+      0,
+    )
+    if (totalDupIds > 0) {
+      items.push(`${totalDupIds} duplicate ID${totalDupIds === 1 ? '' : 's'}`)
+    } else if (activeProfile.exactDuplicateRows > 0) {
+      items.push(`${activeProfile.exactDuplicateRows} duplicate rows`)
+    }
+    if (activeProfile.mixedDateColumns.length > 0) {
+      items.push('mixed dates detected')
+    }
+    if (activeProfile.whitespaceColumns.length > 0) {
+      items.push('whitespace issues')
+    }
+    return items
+  }, [activeProfile])
 
   const discrepancyRows = useMemo(() => {
     return gridRows.filter((row, index) => {
@@ -450,6 +507,34 @@ export function DataGrid() {
     }
   }, [gridRows, gridColumns, rowHighlights])
 
+  const recipeSql = useMemo(() => {
+    const sqlSnapshots = snapshotHistory.filter((s) => Boolean(s.sql))
+    if (sqlSnapshots.length === 0) {
+      return [
+        `-- GridPilot Pro Reproducible DuckDB SQL Recipe`,
+        `-- Table: ${activeTableName || 'none'}`,
+        `-- Run "Mask PII", "Deduplicate", or a natural-language SQL transform to record steps here.`,
+      ].join('\n')
+    }
+
+    const header = [
+      `-- GridPilot Pro Reproducible DuckDB SQL Recipe`,
+      `-- Base Table: ${activeTableName}`,
+      `-- Engine: DuckDB-WASM (Zero-Upload Local Execution)`,
+      '',
+    ]
+
+    const blocks = sqlSnapshots.map((snap, idx) => [
+      `-- Step ${idx + 1} (v${snap.version}) · ${snap.timestamp} · ${snap.label}`,
+      `CREATE OR REPLACE TABLE "${snap.tableName}" AS (`,
+      `  ${snap.sql}`,
+      `);`,
+      '',
+    ])
+
+    return [...header, ...blocks.flat()].join('\n')
+  }, [snapshotHistory, activeTableName])
+
   const recipeJson = useMemo(() => {
     const recorded = getRecordedEventLog()
     const toolSteps = agentLogs
@@ -460,6 +545,7 @@ export function DataGrid() {
         tool: log.toolName,
         status: log.status,
         summary: log.message,
+        ...(log.sql ? { sql: log.sql } : {}),
         timestamp: log.timestamp,
       }))
 
@@ -474,6 +560,7 @@ export function DataGrid() {
           tableName: s.tableName,
           label: s.label,
           sql: s.sql ?? null,
+          timestamp: s.timestamp,
         })),
         recordedOpCount: recorded.length,
         steps: toolSteps,
@@ -512,17 +599,6 @@ export function DataGrid() {
     }
   }
 
-  const handleToggleSqlBar = () => {
-    setSqlBarOpen((prev) => {
-      const next = !prev
-      if (next && activeTableName) {
-        const physicalTable = currentSnapshot?.tableName ?? activeTableName
-        setSqlDraft(`SELECT DISTINCT * FROM "${physicalTable}"`)
-      }
-      return next
-    })
-  }
-
   const handleRunSqlSubmit = async (e: FormEvent) => {
     e.preventDefault()
     if (!sqlDraft.trim() || isLoadingFiles) return
@@ -531,13 +607,15 @@ export function DataGrid() {
 
   const handleCopyRecipe = async () => {
     try {
-      await navigator.clipboard.writeText(recipeJson)
+      await navigator.clipboard.writeText(recipeMode === 'sql' ? recipeSql : recipeJson)
       setCopiedRecipe(true)
       window.setTimeout(() => setCopiedRecipe(false), 1800)
     } catch {
       // Ignore clipboard restrictions
     }
   }
+
+  const busy = isLoadingFiles || isRunning || isReplaying
 
   return (
     <section
@@ -629,7 +707,7 @@ export function DataGrid() {
                 <button
                   type="button"
                   onClick={() => void undo()}
-                  disabled={!canUndo || isLoadingFiles}
+                  disabled={!canUndo || busy}
                   title={
                     canUndo
                       ? `Undo to v${snapshotHistory[historyIndex - 1]?.version}`
@@ -646,7 +724,7 @@ export function DataGrid() {
                 <button
                   type="button"
                   onClick={() => void redo()}
-                  disabled={!canRedo || isLoadingFiles}
+                  disabled={!canRedo || busy}
                   title={
                     canRedo
                       ? `Redo to v${snapshotHistory[historyIndex + 1]?.version}`
@@ -677,13 +755,14 @@ export function DataGrid() {
               {loadedTables.map((tbl) => {
                 const isSelected =
                   activeSourceMode === 'duckdb' && activeTableName === tbl.name
-                const displayCount = isSelected ? totalRowCount : tbl.rowCount
+                const displayCount =
+                  activeRowCountsByTable[tbl.name] ?? tbl.rowCount
                 return (
                   <button
                     key={tbl.name}
                     type="button"
                     onClick={() => void selectTable(tbl.name)}
-                    disabled={isLoadingFiles}
+                    disabled={busy}
                     className={[
                       'inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1 text-[12.5px] font-medium transition',
                       isSelected
@@ -706,7 +785,7 @@ export function DataGrid() {
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={isLoadingFiles}
+                disabled={busy}
                 className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[12.5px] font-medium text-[#0071E3] transition hover:bg-[#0071E3]/8 disabled:opacity-50"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -721,6 +800,60 @@ export function DataGrid() {
             )}
           </div>
         )}
+
+        {/* Whisper-Quiet Local Profile Summary Strip */}
+        <AnimatePresence initial={false}>
+          {activeProfile && (
+            <motion.div
+              key={activeProfile.physicalTableName}
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="shrink-0 overflow-hidden border-b border-black/[0.05] bg-[#F9F9FB]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2 text-[12.5px] text-[#424245]">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      profileSummaryItems.length > 0 ? 'bg-[#D97706]' : 'bg-[#027A48]'
+                    }`}
+                  />
+                  <span className="truncate">
+                    <span className="font-medium text-[#1D1D1F]">Profiler:</span>{' '}
+                    {profileSummaryItems.length > 0
+                      ? profileSummaryItems.join(' · ')
+                      : 'No unmasked PII or duplicates detected'}
+                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-3">
+                  {activeProfile.piiColumns.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void runLocalScrubPII()}
+                      disabled={busy}
+                      className="cursor-pointer text-[12.5px] font-medium text-[#0071E3] transition hover:underline disabled:opacity-45"
+                    >
+                      Mask PII
+                    </button>
+                  )}
+                  {(activeProfile.duplicateIdColumns.length > 0 ||
+                    activeProfile.exactDuplicateRows > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => void runLocalDeduplicate()}
+                      disabled={busy}
+                      className="cursor-pointer text-[12.5px] font-medium text-[#0071E3] transition hover:underline disabled:opacity-45"
+                    >
+                      Deduplicate
+                    </button>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Quiet Error Notice */}
         <AnimatePresence initial={false}>
@@ -829,7 +962,7 @@ export function DataGrid() {
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      disabled={isLoadingFiles || isRunning || isReplaying}
+                      disabled={busy}
                       className="cursor-pointer rounded-full bg-[#0071E3] px-5 py-2 text-[13.5px] font-medium text-white transition hover:bg-[#0077ED] disabled:opacity-50"
                     >
                       Browse Files
@@ -838,7 +971,7 @@ export function DataGrid() {
                     <button
                       type="button"
                       onClick={() => void loadBundledDemoFiles()}
-                      disabled={isLoadingFiles || isRunning || isReplaying}
+                      disabled={busy}
                       className="cursor-pointer rounded-full bg-[#F5F5F7] px-5 py-2 text-[13.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-50"
                     >
                       Load Sample Files
@@ -848,7 +981,7 @@ export function DataGrid() {
                   <button
                     type="button"
                     onClick={() => void runSimulatedWorkflow()}
-                    disabled={isLoadingFiles || isRunning || isReplaying}
+                    disabled={busy}
                     className="mt-4 cursor-pointer text-[12.5px] font-medium text-[#6E6E73] transition hover:text-[#0071E3] disabled:opacity-40"
                   >
                     or run 5-agent Demo Simulation →
@@ -878,14 +1011,19 @@ export function DataGrid() {
                           <input
                             type="text"
                             value={sqlDraft}
-                            onChange={(e) => setSqlDraft(e.target.value)}
-                            placeholder={`SELECT DISTINCT * FROM "${activeTableName}"`}
+                            onChange={(e) =>
+                              setSqlDraftState({
+                                tableKey: activePhysicalTable,
+                                value: e.target.value,
+                              })
+                            }
+                            placeholder={defaultSqlForActive}
                             spellCheck={false}
                             className="w-full rounded-lg border border-black/[0.08] bg-white px-3 py-1.5 font-mono text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] focus:border-[#0071E3] focus:outline-none focus:ring-2 focus:ring-[#0071E3]/20"
                           />
                           <button
                             type="submit"
-                            disabled={!sqlDraft.trim() || isLoadingFiles}
+                            disabled={!sqlDraft.trim() || busy}
                             className="shrink-0 cursor-pointer rounded-full bg-[#0071E3] px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-[#0077ED] disabled:opacity-50"
                           >
                             {isLoadingFiles ? 'Running…' : 'Run Snapshot'}
@@ -907,7 +1045,7 @@ export function DataGrid() {
                     {activeSourceMode === 'duckdb' ? (
                       <button
                         type="button"
-                        onClick={handleToggleSqlBar}
+                        onClick={() => setSqlBarOpen((prev) => !prev)}
                         className={[
                           'inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition',
                           sqlBarOpen
@@ -922,7 +1060,7 @@ export function DataGrid() {
                       <button
                         type="button"
                         onClick={() => void loadBundledDemoFiles()}
-                        disabled={isLoadingFiles}
+                        disabled={busy}
                         className="hidden shrink-0 cursor-pointer text-[12px] font-medium text-[#0071E3] hover:underline sm:inline"
                       >
                         Load Sample DuckDB Files
@@ -953,7 +1091,7 @@ export function DataGrid() {
               {discrepancyRows.length === 0 ? (
                 <div className="flex flex-1 flex-col items-center justify-center rounded-xl bg-[#F5F5F7]/70 px-6 py-12 text-center text-[13.5px] text-[#6E6E73]">
                   No discrepancies flagged yet. Run Demo Run to inspect sample reconciliation
-                  findings, or wait for Phase 4 multi-file reconciliation.
+                  findings, or proceed to Phase 4 for live multi-file reconciliation.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1071,36 +1209,66 @@ export function DataGrid() {
 
           {activeTab === 'recipe' && (
             <div className="flex flex-1 flex-col overflow-hidden p-6">
-              <div className="mb-4 flex items-center justify-between gap-3">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
                     Audit Recipe
                   </h2>
                   <p className="mt-0.5 text-[13px] text-[#6E6E73]">
-                    Deterministic transformation &amp; snapshot log for zero-API replay
+                    Reproducible DuckDB SQL snapshots &amp; structured JSON log
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyRecipe()}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0]"
-                >
-                  {copiedRecipe ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-[#027A48]" />
-                      <span className="text-[#027A48]">Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
-                      <span>Copy JSON</span>
-                    </>
-                  )}
-                </button>
+
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-lg bg-[#E8E8ED]/70 p-0.5 text-[12px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setRecipeMode('sql')}
+                      className={[
+                        'cursor-pointer rounded-md px-2.5 py-1 transition',
+                        recipeMode === 'sql'
+                          ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.08)]'
+                          : 'text-[#6E6E73] hover:text-[#1D1D1F]',
+                      ].join(' ')}
+                    >
+                      SQL
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRecipeMode('json')}
+                      className={[
+                        'cursor-pointer rounded-md px-2.5 py-1 transition',
+                        recipeMode === 'json'
+                          ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.08)]'
+                          : 'text-[#6E6E73] hover:text-[#1D1D1F]',
+                      ].join(' ')}
+                    >
+                      JSON
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRecipe()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0]"
+                  >
+                    {copiedRecipe ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[#027A48]" />
+                        <span className="text-[#027A48]">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
+                        <span>Copy {recipeMode === 'sql' ? 'SQL' : 'JSON'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
               <pre className="flex-1 overflow-auto rounded-xl bg-[#F5F5F7] p-5 font-mono text-[12px] leading-relaxed text-[#1D1D1F]">
-                {recipeJson}
+                {recipeMode === 'sql' ? recipeSql : recipeJson}
               </pre>
             </div>
           )}

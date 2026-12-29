@@ -10,12 +10,16 @@ export function TopBar() {
   const hasReplayLog = useGridStore((s) => s.hasReplayLog)
   const byokConfig = useGridStore((s) => s.byokConfig)
   const loadedTables = useGridStore((s) => s.loadedTables)
+  const activeRowCountsByTable = useGridStore((s) => s.activeRowCountsByTable)
   const engineStatus = useGridStore((s) => s.engineStatus)
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
   const setIsSpecOpen = useGridStore((s) => s.setIsSpecOpen)
 
   const byokConnected = isBYOKConfigured(byokConfig)
-  const totalLoadedRows = loadedTables.reduce((sum, t) => sum + t.rowCount, 0)
+  const totalLoadedRows = loadedTables.reduce(
+    (sum, t) => sum + (activeRowCountsByTable[t.name] ?? t.rowCount),
+    0,
+  )
 
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-4 border-b border-black/[0.06] bg-white/80 px-5 backdrop-blur-xl">

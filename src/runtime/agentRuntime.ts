@@ -1,4 +1,11 @@
 import { z } from 'zod'
+import { getSchemaSummary } from '../engine/duckdbClient'
+import {
+  buildDeduplicateSQL,
+  buildPIIScrubSQL,
+  profileTable,
+  type TableProfile,
+} from '../engine/profiler'
 import {
   chatCompletion,
   isBYOKConfigured,
@@ -63,6 +70,12 @@ const AgentNetworkSpecSchema = z.object({
     storage: z.string().optional(),
     providers: z.array(z.string()),
   }),
+})
+
+const SQLArchitectResponseSchema = z.object({
+  explanation: z.string().min(1),
+  sql: z.string().min(1),
+  affectedDescription: z.string().optional(),
 })
 
 const SAMPLE_COLUMNS = [
@@ -198,6 +211,23 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
+function getActivePhysicalTable(): {
+  baseTable: string
+  physicalTable: string
+} | null {
+  const state = useGridStore.getState()
+  if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) {
+    return null
+  }
+  const track = state.snapshotsByTable[state.activeTableName]
+  const activeSnap =
+    track && track.entries[track.index] ? track.entries[track.index] : null
+  return {
+    baseTable: state.activeTableName,
+    physicalTable: activeSnap ? activeSnap.tableName : state.activeTableName,
+  }
+}
+
 export async function loadAgentNetworkSpec(): Promise<AgentNetworkSpec | null> {
   const store = useGridStore.getState()
   store.setSpecStatus('loading')
@@ -227,6 +257,509 @@ export interface ToolExecutionResult {
   data?: Record<string, unknown>
 }
 
+// ============================================================================
+// PHASE 3: REAL LOCAL PROFILER, PII SCRUBBER, DEDUPLICATOR & SQL ARCHITECT
+// ============================================================================
+
+function formatProfileSummaryMessage(profile: TableProfile): string {
+  const parts: string[] = [
+    `Profiled ${profile.totalRows.toLocaleString()} rows × ${profile.columnCount} columns in "${profile.tableName}" (${profile.durationMs} ms, 0 API calls).`,
+  ]
+
+  if (profile.piiColumns.length > 0) {
+    parts.push(
+      `PII detected in ${profile.piiColumns.length} column${profile.piiColumns.length === 1 ? '' : 's'}: ${profile.piiColumns.map((p) => `${p.column} (${p.piiType})`).join(', ')}.`,
+    )
+  } else {
+    parts.push('No unmasked PII columns detected.')
+  }
+
+  if (profile.duplicateIdColumns.length > 0) {
+    parts.push(
+      `Duplicate IDs: ${profile.duplicateIdColumns.map((d) => `${d.duplicateCount} in ${d.column}`).join(', ')}.`,
+    )
+  } else if (profile.exactDuplicateRows > 0) {
+    parts.push(`Exact duplicate rows: ${profile.exactDuplicateRows}.`)
+  }
+
+  if (profile.mixedDateColumns.length > 0) {
+    parts.push(
+      `Mixed date formats: ${profile.mixedDateColumns.map((m) => `${m.column} (${m.formatsDetected.join(' / ')})`).join(', ')}.`,
+    )
+  }
+
+  if (profile.whitespaceColumns.length > 0) {
+    parts.push(
+      `Whitespace issues in: ${profile.whitespaceColumns.map((w) => w.column).join(', ')}.`,
+    )
+  }
+
+  const nullCols = profile.columns.filter((c) => c.nullCount > 0)
+  if (nullCols.length > 0) {
+    parts.push(
+      `Nulls found in ${nullCols.map((c) => `${c.name} (${c.nullPct}%)`).join(', ')}.`,
+    )
+  }
+
+  return parts.join(' ')
+}
+
+export async function runLocalProfile(): Promise<TableProfile | null> {
+  const ctx = getActivePhysicalTable()
+  if (!ctx) return null
+
+  const store = useGridStore.getState()
+  if (store.isRunning || store.isReplaying) return null
+
+  store.setIsRunning(true)
+  try {
+    const profile = await profileTable(ctx.physicalTable, ctx.baseTable)
+    useGridStore.getState().setTableProfile(ctx.physicalTable, profile)
+
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'profiler',
+      status: profile.piiColumns.length > 0 ? 'warning' : 'success',
+      toolName: 'profile_data',
+      message: formatProfileSummaryMessage(profile),
+      timestamp: nowTime(),
+    })
+
+    return profile
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Local table profiling failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'profiler',
+      status: 'error',
+      toolName: 'profile_data',
+      message: `Profiling error: ${msg}`,
+      timestamp: nowTime(),
+    })
+    return null
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+export async function runLocalScrubPII(): Promise<boolean> {
+  const ctx = getActivePhysicalTable()
+  if (!ctx) return false
+
+  const store = useGridStore.getState()
+  if (store.isRunning || store.isReplaying) return false
+
+  store.setIsRunning(true)
+  try {
+    let profile = store.profilesByTable[ctx.physicalTable]
+    if (!profile) {
+      profile = await profileTable(ctx.physicalTable, ctx.baseTable)
+      useGridStore.getState().setTableProfile(ctx.physicalTable, profile)
+    }
+
+    if (profile.piiColumns.length === 0) {
+      dispatchOp({
+        type: 'addAgentLog',
+        agent: 'profiler',
+        status: 'info',
+        toolName: 'scrub_pii',
+        message: `No unmasked PII columns detected in "${ctx.baseTable}". Your current snapshot is already clean.`,
+        timestamp: nowTime(),
+      })
+      return false
+    }
+
+    const columns = useGridStore.getState().gridColumns
+    const sql = buildPIIScrubSQL(ctx.physicalTable, columns, profile.piiColumns)
+    const maskedColList = profile.piiColumns.map((c) => c.column).join(', ')
+
+    const snapResult = await useGridStore
+      .getState()
+      .runTransformSnapshot(sql, `Masked PII (${maskedColList})`, {
+        silentLog: true,
+        rethrow: true,
+      })
+
+    if (!snapResult) return false
+
+    // Re-profile the newly created snapshot locally so the summary strip reflects 0 PII
+    const updatedProfile = await profileTable(
+      snapResult.snapshot.tableName,
+      ctx.baseTable,
+    )
+    useGridStore
+      .getState()
+      .setTableProfile(snapResult.snapshot.tableName, updatedProfile)
+
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'profiler',
+      status: 'success',
+      toolName: 'scrub_pii',
+      sql,
+      message: `Masked ${profile.piiColumns.length} PII column${profile.piiColumns.length === 1 ? '' : 's'} (${maskedColList}) across ${snapResult.result.totalRows.toLocaleString()} rows locally in ${snapResult.result.durationMs} ms (snapshot v${snapResult.snapshot.version}). Use Undo anytime.`,
+      timestamp: nowTime(),
+    })
+
+    dispatchOp({
+      type: 'addBannerAlert',
+      level: 'success',
+      text: `PII masked locally (${maskedColList}) — snapshot v${snapResult.snapshot.version} active. 0 rows left your browser.`,
+    })
+
+    return true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'PII masking failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'profiler',
+      status: 'error',
+      toolName: 'scrub_pii',
+      message: `PII scrubbing failed: ${msg}`,
+      timestamp: nowTime(),
+    })
+    return false
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+export async function runLocalDeduplicate(): Promise<boolean> {
+  const ctx = getActivePhysicalTable()
+  if (!ctx) return false
+
+  const store = useGridStore.getState()
+  if (store.isRunning || store.isReplaying) return false
+
+  store.setIsRunning(true)
+  try {
+    let profile = store.profilesByTable[ctx.physicalTable]
+    if (!profile) {
+      profile = await profileTable(ctx.physicalTable, ctx.baseTable)
+      useGridStore.getState().setTableProfile(ctx.physicalTable, profile)
+    }
+
+    const beforeCount = profile.totalRows
+    const primaryDupIdCol = profile.duplicateIdColumns[0]?.column
+    const sql = buildDeduplicateSQL(ctx.physicalTable, primaryDupIdCol)
+    const label = primaryDupIdCol
+      ? `Deduplicated by ${primaryDupIdCol}`
+      : 'Removed exact duplicates'
+
+    const snapResult = await useGridStore
+      .getState()
+      .runTransformSnapshot(sql, label, {
+        silentLog: true,
+        rethrow: true,
+      })
+
+    if (!snapResult) return false
+
+    const afterCount = snapResult.result.totalRows
+    const removed = Math.max(0, beforeCount - afterCount)
+
+    const updatedProfile = await profileTable(
+      snapResult.snapshot.tableName,
+      ctx.baseTable,
+    )
+    useGridStore
+      .getState()
+      .setTableProfile(snapResult.snapshot.tableName, updatedProfile)
+
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'sql_architect',
+      status: 'success',
+      toolName: 'clean_table',
+      sql,
+      message:
+        removed > 0
+          ? `Removed ${removed.toLocaleString()} duplicate row${removed === 1 ? '' : 's'} (${beforeCount.toLocaleString()} → ${afterCount.toLocaleString()} rows in ${snapResult.result.durationMs} ms, snapshot v${snapResult.snapshot.version}).`
+          : `Checked "${ctx.baseTable}" — 0 duplicate rows found (${afterCount.toLocaleString()} unique rows).`,
+      timestamp: nowTime(),
+    })
+
+    if (removed > 0) {
+      dispatchOp({
+        type: 'addBannerAlert',
+        level: 'success',
+        text: `Removed ${removed} duplicate rows (${beforeCount.toLocaleString()} → ${afterCount.toLocaleString()}) in snapshot v${snapResult.snapshot.version}.`,
+      })
+    }
+
+    return true
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Deduplication failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'sql_architect',
+      status: 'error',
+      toolName: 'clean_table',
+      message: `Deduplication failed: ${msg}`,
+      timestamp: nowTime(),
+    })
+    return false
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+function parseSQLArchitectJson(rawContent: string): {
+  explanation: string
+  sql: string
+  affectedDescription?: string
+} {
+  const cleaned = rawContent
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim()
+
+  const firstBrace = cleaned.indexOf('{')
+  const lastBrace = cleaned.lastIndexOf('}')
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    throw new Error('Model did not return a valid JSON object.')
+  }
+
+  const candidate = cleaned.slice(firstBrace, lastBrace + 1)
+  const parsed: unknown = JSON.parse(candidate)
+  return SQLArchitectResponseSchema.parse(parsed)
+}
+
+function validateSafeSelectSQL(rawSql: string): string {
+  const normalized = rawSql.trim().replace(/;+\s*$/, '')
+  if (!/^(SELECT|WITH)\b/i.test(normalized)) {
+    throw new Error('Generated SQL must be a read-only SELECT or WITH query.')
+  }
+  if (normalized.includes(';')) {
+    throw new Error('Multiple SQL statements are not allowed.')
+  }
+  const forbidden = /\b(DROP|DELETE|TRUNCATE|ALTER|INSERT|UPDATE|ATTACH|DETACH|COPY|PRAGMA|CREATE)\b/i
+  if (forbidden.test(normalized)) {
+    throw new Error('Generated SQL contains a disallowed DDL/DML keyword.')
+  }
+  return normalized
+}
+
+/**
+ * Self-Healing BYOK SQL Architect (Strict Zero-Upload Privacy: Schema + 5 Masked Samples Only)
+ * Max 2 automatic DuckDB error-driven retries.
+ */
+async function runSelfHealingSQLArchitect(instruction: string): Promise<void> {
+  const ctx = getActivePhysicalTable()
+  if (!ctx) return
+
+  const store = useGridStore.getState()
+  if (!isBYOKConfigured(store.byokConfig)) {
+    dispatchOp(
+      {
+        type: 'addAgentLog',
+        agent: 'system',
+        status: 'info',
+        message:
+          'Connect a BYOK API key (top right "API Key") for freeform natural-language SQL, or use the zero-key local actions above (Profile Table, Mask PII, Deduplicate).',
+        timestamp: nowTime(),
+      },
+      { record: false },
+    )
+    return
+  }
+
+  beginRecordedRun()
+  store.setIsRunning(true)
+
+  dispatchOp({
+    type: 'addAgentLog',
+    agent: 'orchestrator',
+    status: 'running',
+    message: `Routing "${instruction}" to SQL Architect (${store.byokConfig.provider} · ${store.byokConfig.model}; schema-only metadata, 0 raw rows uploaded).`,
+    timestamp: nowTime(),
+  })
+
+  try {
+    // Strictly build Zero-Upload schema context (0 raw rows ever leave browser)
+    const [schemaSummary, profile] = await Promise.all([
+      getSchemaSummary(ctx.physicalTable),
+      profileTable(ctx.physicalTable, ctx.baseTable),
+    ])
+    useGridStore.getState().setTableProfile(ctx.physicalTable, profile)
+
+    const schemaContext = {
+      activeTableIdentifier: ctx.physicalTable,
+      logicalName: ctx.baseTable,
+      rowCount: schemaSummary.rowCount,
+      columns: profile.columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        nullPct: c.nullPct,
+        distinctCount: c.distinctCount,
+        ...(c.min !== undefined ? { min: c.min, max: c.max, avg: c.avg } : {}),
+        ...(c.piiType ? { piiType: c.piiType } : {}),
+      })),
+      exactDuplicateRows: profile.exactDuplicateRows,
+      duplicateIdColumns: profile.duplicateIdColumns,
+      mixedDateColumns: profile.mixedDateColumns,
+      whitespaceColumns: profile.whitespaceColumns,
+      maskedSampleRows: schemaSummary.maskedSampleRows,
+    }
+
+    const messages: ChatMessage[] = [
+      {
+        role: 'system',
+        content: [
+          'You are the GridPilot Pro Self-Healing SQL Architect for DuckDB-WASM.',
+          'You NEVER receive raw user data — only schema metadata and 5 locally masked samples.',
+          'Generate ONE read-only DuckDB SELECT (or WITH ... SELECT) query that transforms the table into a clean result.',
+          `CRITICAL: Always query from the exact quoted table identifier "${ctx.physicalTable}".`,
+          'Return STRICT JSON ONLY (no markdown prose outside JSON) matching:',
+          '{ "explanation": "Short summary of what the SQL does", "sql": "SELECT ... FROM \\"...\\"", "affectedDescription": "Optional short impact note" }',
+          'DuckDB tips:',
+          '- For mixed date formats (YYYY-MM-DD, DD/MM/YYYY, MM-DD-YYYY), use COALESCE(try_strptime(trim(col), \'%Y-%m-%d\'), try_strptime(trim(col), \'%d/%m/%Y\'), try_strptime(trim(col), \'%m-%d-%Y\')) and strftime(..., \'%Y-%m-%d\').',
+          '- For deduplicating by ID, use QUALIFY row_number() OVER (PARTITION BY "id_col") = 1.',
+          '- Use regexp_replace(trim(col), \'\\s+\', \' \', \'g\') to normalize messy internal spaces.',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          `User instruction: ${instruction}`,
+          '',
+          `Zero-upload schema metadata (JSON):`,
+          JSON.stringify(schemaContext, null, 2),
+        ].join('\n'),
+      },
+    ]
+
+    const maxRetries = 2
+    let lastError = ''
+
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      const response = await chatCompletion(store.byokConfig, messages, undefined, {
+        temperature: 0.1,
+      })
+
+      let parsed: { explanation: string; sql: string; affectedDescription?: string }
+      let safeSql: string
+
+      try {
+        parsed = parseSQLArchitectJson(response.content)
+        safeSql = validateSafeSelectSQL(parsed.sql)
+      } catch (parseErr) {
+        lastError =
+          parseErr instanceof Error ? parseErr.message : 'Invalid JSON or SQL output'
+        if (attempt < maxRetries) {
+          dispatchOp({
+            type: 'addAgentLog',
+            agent: 'sql_architect',
+            status: 'warning',
+            toolName: 'clean_table',
+            message: `SQL Architect retrying (${attempt + 1}/${maxRetries}): ${lastError}`,
+            timestamp: nowTime(),
+          })
+          messages.push({ role: 'assistant', content: response.content })
+          messages.push({
+            role: 'user',
+            content: `Your response failed validation: ${lastError}. Reply with STRICT valid JSON containing a single DuckDB SELECT query against "${ctx.physicalTable}".`,
+          })
+          continue
+        }
+        throw new Error(lastError)
+      }
+
+      try {
+        const snapResult = await useGridStore
+          .getState()
+          .runTransformSnapshot(safeSql, parsed.explanation, {
+            silentLog: true,
+            rethrow: true,
+          })
+
+        if (!snapResult) {
+          throw new Error('Snapshot execution returned empty result.')
+        }
+
+        const updatedProfile = await profileTable(
+          snapResult.snapshot.tableName,
+          ctx.baseTable,
+        )
+        useGridStore
+          .getState()
+          .setTableProfile(snapResult.snapshot.tableName, updatedProfile)
+
+        const retryNote =
+          attempt > 0 ? ` (self-healed after ${attempt} retry)` : ''
+        dispatchOp({
+          type: 'addAgentLog',
+          agent: 'sql_architect',
+          status: 'success',
+          toolName: 'clean_table',
+          sql: safeSql,
+          message: `${parsed.explanation}${retryNote}. Snapshot v${snapResult.snapshot.version}: ${snapResult.result.totalRows.toLocaleString()} rows in ${snapResult.result.durationMs} ms.`,
+          timestamp: nowTime(),
+        })
+
+        dispatchOp({
+          type: 'addBannerAlert',
+          level: 'success',
+          text: `${parsed.explanation} — snapshot v${snapResult.snapshot.version} (${snapResult.result.totalRows.toLocaleString()} rows).`,
+        })
+        return
+      } catch (duckErr) {
+        lastError =
+          duckErr instanceof Error ? duckErr.message : 'DuckDB-WASM SQL error'
+
+        if (attempt < maxRetries) {
+          dispatchOp({
+            type: 'addAgentLog',
+            agent: 'sql_architect',
+            status: 'warning',
+            toolName: 'clean_table',
+            sql: safeSql,
+            message: `SQL Architect retrying (${attempt + 1}/${maxRetries}) after DuckDB error: ${lastError}`,
+            timestamp: nowTime(),
+          })
+
+          // Send ONLY failed SQL + DuckDB error message back to LLM for self-repair (0 raw rows!)
+          messages.push({ role: 'assistant', content: response.content })
+          messages.push({
+            role: 'user',
+            content: [
+              `DuckDB-WASM rejected that SQL with error:`,
+              lastError,
+              `Failed SQL: ${safeSql}`,
+              `Fix the DuckDB SQL syntax/types and return ONLY the corrected strict JSON object.`,
+            ].join('\n'),
+          })
+          continue
+        }
+
+        throw new Error(`DuckDB SQL failed after ${maxRetries} retries: ${lastError}`)
+      }
+    }
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'SQL Architect failed'
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'sql_architect',
+      status: 'error',
+      toolName: 'clean_table',
+      message: `SQL Architect error: ${errMsg}`,
+      timestamp: nowTime(),
+    })
+    dispatchOp({
+      type: 'addBannerAlert',
+      level: 'error',
+      text: `SQL Architect: ${errMsg}`,
+    })
+  } finally {
+    useGridStore.getState().setIsRunning(false)
+  }
+}
+
+// ============================================================================
+// PHASE 1 MOCK TOOL DISPATCHER & DEMO INSURANCE WORKFLOW (PRESERVED)
+// ============================================================================
+
 function getCurrentTableOrSeed(): {
   rows: Array<Record<string, unknown>>
   columns: string[]
@@ -247,10 +780,6 @@ function getCurrentTableOrSeed(): {
   }
 }
 
-/**
- * Phase 1 Mock Tool Dispatcher — every tool emits Zod-validated ops via opBus.
- * In Phases 2–5, these handlers delegate directly to local DuckDB-WASM.
- */
 export function executeMockTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -357,7 +886,7 @@ export function executeMockTool(
           agent: 'sql_architect',
           status: 'success',
           toolName: 'clean_table',
-          message: `Normalized USD numeric precision and standardized settlement statuses in "${tableName}" (Phase 1 mock SQL transform).`,
+          message: `Normalized USD numeric precision and standardized settlement statuses in "${tableName}" (Demo SQL transform).`,
           timestamp: nowTime(),
         },
         { record },
@@ -520,11 +1049,6 @@ export function executeMockTool(
   }
 }
 
-/**
- * 5-Step Simulated Multi-Agent Workflow (Zero API Key Required)
- * Profiler -> PII Scrubber -> SQL Architect -> Auditor -> Visualizer
- * Emits real Zod-validated ops into opBus so judges can verify live UI mutations & Replay immediately.
- */
 export async function runSimulatedWorkflow(): Promise<void> {
   const store = useGridStore.getState()
   if (store.isRunning || store.isReplaying) return
@@ -544,11 +1068,9 @@ export async function runSimulatedWorkflow(): Promise<void> {
     })
 
     await wait(450)
-    // Step 1: Profiler
     executeMockTool('profile_data', { tableName: 'stripe_vs_ledger_q4', detectPii: true })
 
     await wait(550)
-    // Step 2: PII Scrubber
     executeMockTool('scrub_pii', {
       tableName: 'stripe_vs_ledger_q4',
       columns: ['customer_email'],
@@ -556,7 +1078,6 @@ export async function runSimulatedWorkflow(): Promise<void> {
     })
 
     await wait(550)
-    // Step 3: SQL Architect (Clean + Reconcile -> switches to Discrepancies tab)
     executeMockTool('clean_table', {
       tableName: 'stripe_vs_ledger_q4',
       operations: ['normalize_currency', 'deduplicate'],
@@ -570,7 +1091,6 @@ export async function runSimulatedWorkflow(): Promise<void> {
     })
 
     await wait(650)
-    // Step 4: Auditor (Flags outlier -> highlights Row 7 red & switches back to Grid)
     executeMockTool('detect_anomalies', {
       tableName: 'stripe_vs_ledger_q4',
       amountColumn: 'variance_usd',
@@ -578,7 +1098,6 @@ export async function runSimulatedWorkflow(): Promise<void> {
     })
 
     await wait(600)
-    // Step 5: Visualizer (Preview Charts summary briefly, then publish Recipe & return to Grid)
     dispatchOp({ type: 'setActiveTab', tab: 'charts' })
     dispatchOp({
       type: 'addAgentLog',
@@ -586,7 +1105,7 @@ export async function runSimulatedWorkflow(): Promise<void> {
       status: 'success',
       toolName: 'export_recipe',
       message:
-        'Generated variance breakdown chart and compiled deterministic 5-step audit recipe. Click "Replay Last Run" anytime for zero-API playback.',
+        'Generated variance breakdown chart and compiled deterministic 5-step audit recipe. Click "Replay" anytime for zero-API playback.',
       timestamp: nowTime(),
     })
     await wait(550)
@@ -613,10 +1132,6 @@ function specToOpenAITools(spec: AgentNetworkSpec | null): OpenAIToolDefinition[
   }))
 }
 
-/**
- * Live BYOK Agent Tool-Calling Loop
- * Uses llmAdapter when BYOK is configured; only sends compact schema metadata (zero raw rows).
- */
 export async function runUserInstruction(instruction: string): Promise<void> {
   const trimmed = instruction.trim()
   if (!trimmed) return
@@ -624,6 +1139,13 @@ export async function runUserInstruction(instruction: string): Promise<void> {
   const store = useGridStore.getState()
   if (store.isRunning || store.isReplaying) return
 
+  // When a real local DuckDB-WASM table is active, route to Phase 3 Self-Healing SQL Architect
+  if (store.activeSourceMode === 'duckdb' && store.activeTableName) {
+    await runSelfHealingSQLArchitect(trimmed)
+    return
+  }
+
+  // Otherwise preserve Phase 1 BYOK tool-calling workflow on demo schema
   if (!isBYOKConfigured(store.byokConfig)) {
     dispatchOp(
       {
@@ -631,7 +1153,7 @@ export async function runUserInstruction(instruction: string): Promise<void> {
         agent: 'system',
         status: 'warning',
         message:
-          'No BYOK API key configured. Open "API Key (BYOK)" to connect OpenAI / Gemini / Groq / OpenRouter / Otari, or click "Demo Run" to test the 5-agent workflow locally.',
+          'No BYOK API key configured. Open "API Key" to connect OpenAI / Gemini / Groq / OpenRouter / Otari, load local files for zero-key profiling & PII scrubbing, or click "Demo Run".',
         timestamp: nowTime(),
       },
       { record: false },
@@ -640,7 +1162,7 @@ export async function runUserInstruction(instruction: string): Promise<void> {
       {
         type: 'addBannerAlert',
         level: 'info',
-        text: 'Configure a BYOK API key to run live LLM tool calls, or use "Demo Run" for instant local simulation.',
+        text: 'Configure an API key for live LLM SQL calls, or load Sample Files / Demo Run.',
       },
       { record: false },
     )
@@ -742,9 +1264,6 @@ export async function runUserInstruction(instruction: string): Promise<void> {
   }
 }
 
-/**
- * Inbound Open Agentic Web A2A Entry Point (WebMCP, Deep-Link, postMessage)
- */
 export function invokeInboundA2ATool(
   toolName: string,
   args: Record<string, unknown>,
@@ -766,6 +1285,25 @@ export function invokeInboundA2ATool(
     message: `Inbound A2A call via ${channelLabel} -> invoking "${toolName}" with args ${JSON.stringify(args)}.`,
     timestamp: nowTime(),
   })
+
+  // Route profile_data / scrub_pii to live local DuckDB tools if a real table is loaded
+  const ctx = getActivePhysicalTable()
+  if (ctx && toolName === 'profile_data') {
+    void runLocalProfile()
+    return {
+      ok: true,
+      tool: toolName,
+      summary: `Triggered live DuckDB local profile on "${ctx.baseTable}".`,
+    }
+  }
+  if (ctx && toolName === 'scrub_pii') {
+    void runLocalScrubPII()
+    return {
+      ok: true,
+      tool: toolName,
+      summary: `Triggered live DuckDB PII scrubber on "${ctx.baseTable}".`,
+    }
+  }
 
   return executeMockTool(toolName, args)
 }

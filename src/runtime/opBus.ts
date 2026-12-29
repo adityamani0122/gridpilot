@@ -46,6 +46,7 @@ export const AddAgentLogOpSchema = z.object({
   status: AgentLogStatusSchema,
   message: z.string().min(1),
   toolName: z.string().optional(),
+  sql: z.string().optional(),
   timestamp: z.string(),
 })
 
@@ -85,6 +86,7 @@ export interface AgentLogEntry {
   status: AgentLogStatus
   message: string
   toolName?: string
+  sql?: string
   timestamp: string
 }
 

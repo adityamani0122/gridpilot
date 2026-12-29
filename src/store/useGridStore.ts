@@ -6,10 +6,12 @@ import {
   loadFileToTable,
   queryRows,
   type ColumnMeta,
+  type DuckDBQueryResult,
   type DuckDBTableInfo,
   type EngineStatus,
   type SnapshotEntry,
 } from '../engine/duckdbClient'
+import type { TableProfile } from '../engine/profiler'
 import {
   clearBYOKConfig,
   loadBYOKConfig,
@@ -109,11 +111,13 @@ interface GridStoreState {
   mockColumns: string[]
   activeTableName: string
 
-  // Phase 2 DuckDB-WASM & Virtualized Grid state
+  // Phase 2 & 3 DuckDB-WASM, Virtualized Grid, Snapshots & Profiler state
   engineStatus: EngineStatus
   engineError: string | null
   activeSourceMode: 'empty' | 'duckdb' | 'mock'
   loadedTables: DuckDBTableInfo[]
+  activeRowCountsByTable: Record<string, number>
+  profilesByTable: Record<string, TableProfile>
   gridColumns: ColumnMeta[]
   gridRows: Array<Record<string, unknown>>
   totalRowCount: number
@@ -142,14 +146,19 @@ interface GridStoreState {
   resetTransientUI: () => void
   resetWorkspace: () => void
 
-  // Phase 2 DuckDB & Snapshot actions
+  // Phase 2 & 3 DuckDB, Snapshot & Profiler actions
   ensureEngineReady: () => Promise<void>
   ingestFiles: (files: File[]) => Promise<void>
   loadBundledDemoFiles: () => Promise<void>
   selectTable: (baseTableName: string) => Promise<void>
-  runTransformSnapshot: (sql: string, label?: string) => Promise<void>
+  runTransformSnapshot: (
+    sql: string,
+    label?: string,
+    options?: { silentLog?: boolean; rethrow?: boolean },
+  ) => Promise<{ snapshot: SnapshotEntry; result: DuckDBQueryResult } | null>
   undo: () => Promise<void>
   redo: () => Promise<void>
+  setTableProfile: (physicalTableName: string, profile: TableProfile) => void
   clearTableError: () => void
 }
 
@@ -208,6 +217,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
   engineError: null,
   activeSourceMode: 'empty',
   loadedTables: [],
+  activeRowCountsByTable: {},
+  profilesByTable: {},
   gridColumns: [],
   gridRows: [],
   totalRowCount: 0,
@@ -271,6 +282,7 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
                 status: op.status,
                 message: op.message,
                 toolName: op.toolName,
+                sql: op.sql,
                 timestamp: op.timestamp,
               },
             ],
@@ -375,6 +387,14 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
 
   clearTableError: () => set({ tableError: null }),
 
+  setTableProfile: (physicalTableName, profile) =>
+    set((state) => ({
+      profilesByTable: {
+        ...state.profilesByTable,
+        [physicalTableName]: profile,
+      },
+    })),
+
   ensureEngineReady: async () => {
     if (get().engineStatus === 'ready') return
     set({ engineStatus: 'loading', engineError: null })
@@ -391,7 +411,16 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
 
   ingestFiles: async (files: File[]) => {
     if (files.length === 0) return
-    set({ isLoadingFiles: true, tableError: null })
+    // Clear stale Phase 1 banners/mock data immediately when loading real files
+    set({
+      isLoadingFiles: true,
+      tableError: null,
+      banners: [],
+      mockRows: [],
+      mockColumns: [],
+      highlightedRows: {},
+      rowHighlights: {},
+    })
     const startedAt = performance.now()
 
     try {
@@ -407,6 +436,18 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       const nextSnapshotsByTable: Record<string, TableSnapshotTrack> = {
         ...get().snapshotsByTable,
       }
+      const nextRowCounts: Record<string, number> = {
+        ...get().activeRowCountsByTable,
+      }
+      const nextProfiles: Record<string, TableProfile> = {
+        ...get().profilesByTable,
+      }
+
+      for (const tbl of allTables) {
+        if (!(tbl.name in nextRowCounts)) {
+          nextRowCounts[tbl.name] = tbl.rowCount
+        }
+      }
 
       for (const info of loadedInfos) {
         const v0: SnapshotEntry = {
@@ -420,6 +461,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
           entries: [v0],
           index: 0,
         }
+        nextRowCounts[info.name] = info.rowCount
+        delete nextProfiles[info.name]
       }
 
       const targetTable = loadedInfos[0].name
@@ -432,6 +475,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
 
       set((state) => ({
         loadedTables: allTables,
+        activeRowCountsByTable: nextRowCounts,
+        profilesByTable: nextProfiles,
         activeTableName: targetTable,
         activeSourceMode: 'duckdb',
         activeTab: 'grid',
@@ -442,6 +487,9 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         snapshotsByTable: nextSnapshotsByTable,
         snapshotHistory: activeTrack.entries,
         historyIndex: activeTrack.index,
+        banners: [],
+        mockRows: [],
+        mockColumns: [],
         highlightedRows: {},
         rowHighlights: {},
         isLoadingFiles: false,
@@ -453,7 +501,7 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
             agent: 'system',
             status: 'success',
             toolName: 'duckdb_ingest',
-            message: `Loaded ${loadedInfos.map((t) => `${t.name} (${t.rowCount.toLocaleString()} rows)`).join(', ')} into local DuckDB-WASM in ${totalMs} ms. 0 rows left the browser.`,
+            message: `Loaded ${loadedInfos.map((t) => `${t.name} (${t.rowCount.toLocaleString()} rows)`).join(', ')} locally into DuckDB-WASM in ${totalMs} ms. 0 rows left the browser.`,
             timestamp: nowTime(),
           },
         ],
@@ -466,7 +514,15 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
   },
 
   loadBundledDemoFiles: async () => {
-    set({ isLoadingFiles: true, tableError: null })
+    set({
+      isLoadingFiles: true,
+      tableError: null,
+      banners: [],
+      mockRows: [],
+      mockColumns: [],
+      highlightedRows: {},
+      rowHighlights: {},
+    })
     try {
       const demoSources = [
         { url: '/demo-data/store_orders.csv', filename: 'store_orders.csv' },
@@ -517,6 +573,10 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       set((state) => ({
         activeTableName: baseTableName,
         activeSourceMode: 'duckdb',
+        activeRowCountsByTable: {
+          ...state.activeRowCountsByTable,
+          [baseTableName]: queryRes.totalRows,
+        },
         gridColumns: queryRes.columns,
         gridRows: queryRes.rows,
         totalRowCount: queryRes.totalRows,
@@ -539,13 +599,13 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
     }
   },
 
-  runTransformSnapshot: async (sql: string, label?: string) => {
+  runTransformSnapshot: async (sql, label, options = {}) => {
     const state = get()
     if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) {
-      set({
-        tableError: 'Load a local DuckDB table first before running SQL transforms.',
-      })
-      return
+      const msg = 'Load a local DuckDB table first before running SQL transforms.'
+      set({ tableError: msg })
+      if (options.rethrow) throw new Error(msg)
+      return null
     }
 
     const baseTable = state.activeTableName
@@ -584,6 +644,10 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       const nextIndex = nextEntries.length - 1
 
       set((prev) => ({
+        activeRowCountsByTable: {
+          ...prev.activeRowCountsByTable,
+          [baseTable]: result.totalRows,
+        },
         gridColumns: result.columns,
         gridRows: result.rows,
         totalRowCount: result.totalRows,
@@ -601,22 +665,31 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         rowHighlights: {},
         isLoadingFiles: false,
         tableError: null,
-        agentLogs: [
-          ...prev.agentLogs,
-          {
-            id: nextId('log'),
-            agent: 'sql_architect',
-            status: 'success',
-            toolName: `snapshot_v${snapshot.version}`,
-            message: `Created immutable snapshot ${snapshot.tableName} (${result.totalRows.toLocaleString()} rows in ${result.durationMs} ms). Use Undo/Redo anytime.`,
-            timestamp: nowTime(),
-          },
-        ],
+        agentLogs: options.silentLog
+          ? prev.agentLogs
+          : [
+              ...prev.agentLogs,
+              {
+                id: nextId('log'),
+                agent: 'sql_architect',
+                status: 'success',
+                toolName: `snapshot_v${snapshot.version}`,
+                sql: snapshot.sql,
+                message: `Created immutable snapshot ${snapshot.tableName} (${result.totalRows.toLocaleString()} rows in ${result.durationMs} ms). Use Undo/Redo anytime.`,
+                timestamp: nowTime(),
+              },
+            ],
       }))
+
+      return { snapshot, result }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'DuckDB SQL execution failed'
-      set({ isLoadingFiles: false, tableError: msg })
+      set({ isLoadingFiles: false, tableError: options.rethrow ? null : msg })
+      if (options.rethrow) {
+        throw err instanceof Error ? err : new Error(msg)
+      }
+      return null
     }
   },
 
@@ -634,6 +707,10 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
     try {
       const result = await queryRows(targetSnap.tableName)
       set((prev) => ({
+        activeRowCountsByTable: {
+          ...prev.activeRowCountsByTable,
+          [baseTable]: result.totalRows,
+        },
         gridColumns: result.columns,
         gridRows: result.rows,
         totalRowCount: result.totalRows,
@@ -667,6 +744,10 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
     try {
       const result = await queryRows(targetSnap.tableName)
       set((prev) => ({
+        activeRowCountsByTable: {
+          ...prev.activeRowCountsByTable,
+          [baseTable]: result.totalRows,
+        },
         gridColumns: result.columns,
         gridRows: result.rows,
         totalRowCount: result.totalRows,

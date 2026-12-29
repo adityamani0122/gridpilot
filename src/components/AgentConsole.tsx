@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowUp, PanelRightClose, PanelRightOpen } from 'lucide-react'
-import { runSimulatedWorkflow, runUserInstruction } from '../runtime/agentRuntime'
+import {
+  runLocalDeduplicate,
+  runLocalProfile,
+  runLocalScrubPII,
+  runSimulatedWorkflow,
+  runUserInstruction,
+} from '../runtime/agentRuntime'
 import { PROVIDER_PRESETS, isBYOKConfigured } from '../runtime/llmAdapter'
 import type { AgentLogStatus, AgentRole } from '../runtime/opBus'
 import { useGridStore } from '../store/useGridStore'
@@ -32,23 +38,28 @@ function getStatusDotClass(status: AgentLogStatus): string {
 }
 
 const STARTER_PROMPTS = [
-  'Profile the dataset and scrub customer PII locally',
-  'Reconcile ledger vs bank settlements and flag outliers',
-  'Export a reproducible SQL/JSON audit recipe',
+  'Standardize mixed dates & trim spaces',
+  'Filter paid UPI orders above ₹5,000',
+  'Remove duplicate order_ids and clean city casing',
 ]
 
 export function AgentConsole() {
   const agentLogs = useGridStore((s) => s.agentLogs)
   const isRunning = useGridStore((s) => s.isRunning)
   const isReplaying = useGridStore((s) => s.isReplaying)
+  const isLoadingFiles = useGridStore((s) => s.isLoadingFiles)
+  const activeSourceMode = useGridStore((s) => s.activeSourceMode)
   const byokConfig = useGridStore((s) => s.byokConfig)
   const clearLogs = useGridStore((s) => s.clearLogs)
   const setIsBYOKOpen = useGridStore((s) => s.setIsBYOKOpen)
 
   const [prompt, setPrompt] = useState('')
   const [collapsed, setCollapsed] = useState(false)
+  const [expandedSqlIds, setExpandedSqlIds] = useState<Record<string, boolean>>({})
   const feedEndRef = useRef<HTMLDivElement | null>(null)
   const byokReady = isBYOKConfigured(byokConfig)
+  const busy = isRunning || isReplaying || isLoadingFiles
+  const hasLocalTable = activeSourceMode === 'duckdb'
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -56,10 +67,14 @@ export function AgentConsole() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    if (!prompt.trim() || isRunning || isReplaying) return
+    if (!prompt.trim() || busy) return
     const text = prompt
     setPrompt('')
     await runUserInstruction(text)
+  }
+
+  const toggleSqlVisibility = (id: string) => {
+    setExpandedSqlIds((prev) => ({ ...prev, [id]: !prev[id] }))
   }
 
   if (collapsed) {
@@ -99,7 +114,7 @@ export function AgentConsole() {
             <button
               type="button"
               onClick={clearLogs}
-              disabled={isRunning || isReplaying}
+              disabled={busy}
               className="cursor-pointer rounded-full px-2.5 py-1 text-[12px] font-medium text-[#86868B] transition hover:bg-[#F5F5F7] hover:text-[#1D1D1F] disabled:opacity-40"
             >
               Clear
@@ -126,8 +141,8 @@ export function AgentConsole() {
                 Local multi-agent timeline
               </p>
               <p className="text-[13px] leading-relaxed text-[#6E6E73]">
-                Watch profiling, PII scrubbing, reconciliation, and anomaly audits stream here in
-                real time.
+                Profile schemas, scrub PII locally with zero API calls, or ask the Self-Healing
+                SQL Architect to transform your tables.
               </p>
               <button
                 type="button"
@@ -157,66 +172,137 @@ export function AgentConsole() {
         ) : (
           <div className="relative space-y-5 before:absolute before:top-2 before:bottom-2 before:left-[3px] before:w-px before:bg-black/[0.07]">
             <AnimatePresence initial={false}>
-              {agentLogs.map((entry) => (
-                <motion.div
-                  key={entry.id}
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
-                  className="relative pl-5"
-                >
-                  <span
-                    className={`absolute top-[6px] left-0 h-[7px] w-[7px] rounded-full ring-4 ring-white ${getStatusDotClass(entry.status)}`}
-                  />
+              {agentLogs.map((entry) => {
+                const isSqlExpanded = Boolean(expandedSqlIds[entry.id])
+                return (
+                  <motion.div
+                    key={entry.id}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+                    className="relative pl-5"
+                  >
+                    <span
+                      className={`absolute top-[6px] left-0 h-[7px] w-[7px] rounded-full ring-4 ring-white ${getStatusDotClass(entry.status)}`}
+                    />
 
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
-                      <span className="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
-                        {AGENT_NAMES[entry.agent]}
-                      </span>
-                      {entry.toolName && (
-                        <span className="font-mono text-[11px] text-[#86868B]">
-                          {entry.toolName}
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                        <span className="text-[13px] font-semibold tracking-[-0.01em] text-[#1D1D1F]">
+                          {AGENT_NAMES[entry.agent]}
                         </span>
-                      )}
+                        {entry.toolName && (
+                          <span className="font-mono text-[11px] text-[#86868B]">
+                            {entry.toolName}
+                          </span>
+                        )}
+                      </div>
+                      <span className="shrink-0 tabular-nums text-[11px] text-[#86868B]">
+                        {entry.timestamp}
+                      </span>
                     </div>
-                    <span className="shrink-0 tabular-nums text-[11px] text-[#86868B]">
-                      {entry.timestamp}
-                    </span>
-                  </div>
 
-                  <p className="mt-1 text-[13px] leading-[1.55] text-[#424245]">
-                    {entry.message}
-                  </p>
-                </motion.div>
-              ))}
+                    <p className="mt-1 text-[13px] leading-[1.55] text-[#424245]">
+                      {entry.message}
+                    </p>
+
+                    {entry.sql && (
+                      <div className="mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSqlVisibility(entry.id)}
+                          className="cursor-pointer text-[12px] font-medium text-[#0071E3] transition hover:underline"
+                        >
+                          {isSqlExpanded ? 'Hide SQL' : 'View SQL'}
+                        </button>
+
+                        <AnimatePresence initial={false}>
+                          {isSqlExpanded && (
+                            <motion.pre
+                              initial={{ opacity: 0, height: 0 }}
+                              animate={{ opacity: 1, height: 'auto' }}
+                              exit={{ opacity: 0, height: 0 }}
+                              className="mt-2 overflow-x-auto rounded-lg bg-[#F5F5F7] p-3 font-mono text-[11px] leading-relaxed text-[#1D1D1F]"
+                            >
+                              {entry.sql}
+                            </motion.pre>
+                          )}
+                        </AnimatePresence>
+                      </div>
+                    )}
+                  </motion.div>
+                )
+              })}
             </AnimatePresence>
           </div>
         )}
         <div ref={feedEndRef} />
       </div>
 
-      {/* Floating Apple-Style Prompt Input */}
+      {/* Bottom Quick-Action Pills (when local DuckDB table is active) + Floating Prompt Bar */}
       <form
         onSubmit={(e) => void handleSubmit(e)}
         className="shrink-0 border-t border-black/[0.05] bg-white px-4 pt-3 pb-4"
       >
+        {hasLocalTable && (
+          <div className="mb-2.5 space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void runLocalProfile()}
+                disabled={busy}
+                className="cursor-pointer rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-45"
+              >
+                Profile Table
+              </button>
+              <button
+                type="button"
+                onClick={() => void runLocalScrubPII()}
+                disabled={busy}
+                className="cursor-pointer rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-45"
+              >
+                Mask PII
+              </button>
+              <button
+                type="button"
+                onClick={() => void runLocalDeduplicate()}
+                disabled={busy}
+                className="cursor-pointer rounded-full bg-[#F5F5F7] px-3 py-1 text-[12px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-45"
+              >
+                Deduplicate
+              </button>
+            </div>
+
+            {prompt.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setPrompt('Standardize mixed dates & trim spaces')}
+                className="block cursor-pointer truncate text-left text-[11.5px] text-[#86868B] transition hover:text-[#0071E3]"
+              >
+                Try: &ldquo;Standardize mixed dates &amp; trim spaces&rdquo;
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="flex items-center gap-2 rounded-2xl border border-black/[0.06] bg-[#F5F5F7] py-1.5 pr-1.5 pl-3.5 transition focus-within:border-[#0071E3]/40 focus-within:bg-white focus-within:ring-2 focus-within:ring-[#0071E3]/20">
           <input
             type="text"
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            disabled={isRunning || isReplaying}
+            disabled={busy}
             placeholder={
-              byokReady
-                ? 'Ask GridPilot to profile, scrub, or audit…'
+              hasLocalTable
+                ? byokReady
+                  ? 'Describe a SQL transform…'
+                  : 'Ask SQL Architect (requires API key)…'
                 : 'Ask GridPilot…'
             }
             className="w-full bg-transparent text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={!prompt.trim() || isRunning || isReplaying}
+            disabled={!prompt.trim() || busy}
             aria-label="Send instruction"
             className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#0071E3] text-white transition hover:bg-[#0077ED] disabled:cursor-not-allowed disabled:bg-[#D2D2D7] disabled:text-white"
           >
@@ -238,7 +324,7 @@ export function AgentConsole() {
               onClick={() => setIsBYOKOpen(true)}
               className="cursor-pointer text-[#6E6E73] transition hover:text-[#0071E3]"
             >
-              Connect API key for live calls
+              Connect API key for NL SQL
             </button>
           )}
           <span>Schema only</span>
