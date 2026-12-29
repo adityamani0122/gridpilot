@@ -21,22 +21,22 @@
 - Inbound A2A adapters (`src/runtime/webmcp.ts`) for `navigator.modelContext`, `#task=` hash deep-links, and `window.postMessage`.
 - Workbench UI components: `TopBar`, `BYOKDrawer`, `SpecInspector`, `DataGrid` (4-tab shell), `AgentConsole`.
 
-### Phase 2 — DuckDB-WASM Engine & Virtualized Grid
+### Phase 2 — DuckDB-WASM Engine & Virtualized Grid *(Complete)*
 - Implement `src/engine/duckdbClient.ts` with singleton `@duckdb/duckdb-wasm` initialization, CSV/Parquet/XLSX ingestion (`xlsx`), and safe read/write SQL execution.
 - Upgrade `DataGrid` with `@tanstack/react-table` + `@tanstack/react-virtual` for 100k+ row smooth scrolling, column sorting, type badges, and drag-and-drop multi-file upload.
 - Wire real DuckDB query outputs into the grid state and active table switcher.
 
-### Phase 3 — Profiler + PII Scrubber + Self-Healing SQL Architect
+### Phase 3 — Profiler + PII Scrubber + Self-Healing SQL Architect *(Complete)*
 - Implement `src/engine/profiler.ts` to compute zero-row-leakage schema summaries (null %, distinct counts, min/max, regex PII detectors for email/SSN/phone/card).
 - Wire `profile_data`, `scrub_pii`, and `clean_table` tools to execute real DuckDB SQL transformations.
 - Add self-healing SQL execution loop: catch DuckDB SQL errors and feed the error + schema back to `sql_architect` for automatic retry (max 3 attempts).
 
-### Phase 4 — Multi-File Reconciliation + Anomaly Auditor
+### Phase 4 — Multi-File Reconciliation + Anomaly Auditor *(Complete)*
 - Wire `reconcile_files` for cross-table fuzzy/key joins (e.g., Bank Statement vs. Ledger vs. Payouts), surfacing matched, missing, and amount-mismatch records in the **Discrepancies** tab.
 - Wire `detect_anomalies` using statistical z-score / IQR / duplicate / Benford checks inside DuckDB-WASM, applying live `highlightRows` ops (`red`, `amber`, `green`) with auditable reasoning.
 - Support optional outbound rule-pack fetching (`external_networks`) for tax/FX validation.
 
-### Phase 5 — Auto-Charts + Recipe Export + Live Demo Datasets & Polish
+### Phase 5 — Auto-Charts + Recipe Export + Live Demo Datasets & Polish *(Complete)*
 - Wire `visualizer` agent outputs into interactive `recharts` visualizations in the **Charts** tab.
 - Implement `src/engine/exporters.ts` for `export_recipe` (reproducible SQL + JSON transformation pipeline, cleaned CSV/XLSX/Parquet download).
 - Bundle curated local demo datasets (e.g., SaaS Stripe-vs-Ledger reconciliation with injected PII & anomalies) for one-click judging demos and final UX polish.

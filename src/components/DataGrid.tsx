@@ -23,7 +23,9 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  ChevronDown,
   Copy,
+  Download,
   Loader2,
   Plus,
   Redo2,
@@ -43,12 +45,25 @@ import {
 } from 'recharts'
 import type { ColumnMeta } from '../engine/duckdbClient'
 import {
+  exportAuditWorkbookXLSX,
+  exportRecipeJSON,
+  exportRecipeSQL,
+  exportTableToCSV,
+  exportTableToXLSX,
+} from '../engine/exporters'
+import {
+  computeAutoCharts,
+  type AutoChartCardData,
+  type AutoChartsBundle,
+} from '../engine/profiler'
+import {
   runLocalDeduplicate,
   runLocalReconcile,
   runLocalScrubPII,
   runSimulatedWorkflow,
 } from '../runtime/agentRuntime'
 import {
+  dispatchOp,
   getRecordedEventLog,
   type DiscrepancyFilter,
   type HighlightColor,
@@ -175,6 +190,18 @@ function formatMoney(
   })}`
 }
 
+function formatCompactAxisTick(
+  val: number,
+  currency?: 'INR' | 'USD' | null,
+  isCount?: boolean,
+): string {
+  const sym = !isCount && currency === 'INR' ? '₹' : !isCount && currency === 'USD' ? '$' : ''
+  const abs = Math.abs(val)
+  if (abs >= 1_000_000) return `${sym}${(val / 1_000_000).toFixed(1)}M`
+  if (abs >= 1_000) return `${sym}${(val / 1_000).toFixed(0)}k`
+  return `${sym}${val}`
+}
+
 function formatCellValue(
   column: string,
   value: unknown,
@@ -199,7 +226,7 @@ function formatCellValue(
 function estimateColumnWidth(col: ColumnMeta): number {
   const lower = col.name.toLowerCase()
   if (lower === 'row_id') return 64
-  if (lower === 'audit_reason') return 310
+  if (lower === 'audit_reason' || lower.includes('reason')) return 320
   if (lower.includes('email')) return 225
   if (lower.includes('phone') || lower.includes('utr')) return 175
   if (lower.includes('name')) return 165
@@ -207,6 +234,87 @@ function estimateColumnWidth(col: ColumnMeta): number {
   if (lower.includes('status') || lower.includes('method')) return 145
   if (lower.includes('amount') || lower.includes('usd') || lower.includes('fee')) return 142
   return 145
+}
+
+function AnalyticsChartCard({ card }: { card: AutoChartCardData }) {
+  return (
+    <div className="flex min-h-[300px] flex-col rounded-2xl border border-black/[0.06] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+      <div className="mb-4">
+        <h3 className="text-[15px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
+          {card.title}
+        </h3>
+        <p className="mt-0.5 text-[12.5px] text-[#6E6E73]">{card.subtitle}</p>
+      </div>
+
+      {card.data.length === 0 ? (
+        <div className="flex flex-1 items-center justify-center rounded-xl bg-[#F5F5F7]/70 text-[13px] text-[#86868B]">
+          No chartable records for this view.
+        </div>
+      ) : (
+        <div className="min-h-[220px] flex-1">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart
+              data={card.data}
+              margin={{ top: 8, right: 12, left: 4, bottom: 20 }}
+            >
+              <CartesianGrid vertical={false} stroke="#EBEBF0" strokeDasharray="0" />
+              <XAxis
+                dataKey="name"
+                axisLine={false}
+                tickLine={false}
+                interval={0}
+                angle={card.data.length > 6 ? -24 : 0}
+                textAnchor={card.data.length > 6 ? 'end' : 'middle'}
+                height={card.data.length > 6 ? 48 : 28}
+                tick={{ fill: '#6E6E73', fontSize: 11 }}
+              />
+              <YAxis
+                axisLine={false}
+                tickLine={false}
+                width={56}
+                tickFormatter={(v: number) =>
+                  formatCompactAxisTick(v, card.currency, card.isCount)
+                }
+                tick={{ fill: '#86868B', fontSize: 11 }}
+              />
+              <Tooltip
+                cursor={{ fill: 'rgba(0, 113, 227, 0.04)' }}
+                formatter={(value: unknown, _name: unknown, item: { payload?: { secondaryText?: string } }) => {
+                  const num = Number(value ?? 0)
+                  const formatted = card.isCount
+                    ? `${num.toLocaleString('en-US')} rows`
+                    : formatMoney(num, card.currency)
+                  const extra = item?.payload?.secondaryText
+                    ? ` · ${item.payload.secondaryText}`
+                    : ''
+                  return [`${formatted}${extra}`, card.valueLabel]
+                }}
+                contentStyle={{
+                  backgroundColor: '#FFFFFF',
+                  border: '1px solid rgba(0, 0, 0, 0.07)',
+                  borderRadius: '12px',
+                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.08)',
+                  fontSize: '12.5px',
+                  color: '#1D1D1F',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              />
+              <Bar
+                dataKey="value"
+                name={card.valueLabel}
+                radius={[6, 6, 0, 0]}
+                maxBarSize={42}
+              >
+                {card.data.map((entry, idx) => (
+                  <Cell key={`${entry.name}_${idx}`} fill={entry.fill} />
+                ))}
+              </Bar>
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
+  )
 }
 
 interface VirtualizedTableProps {
@@ -265,7 +373,6 @@ function VirtualizedTableView({
     overscan: 14,
   })
 
-  // Imperatively scroll virtualizer when user clicks "Inspect Row →" from Discrepancies
   useEffect(() => {
     if (!scrollTargetRowIndex || scrollTargetToken === 0 || tableRows.length === 0) {
       return
@@ -296,7 +403,7 @@ function VirtualizedTableView({
   const renderExtraAuditColumn = showAuditColumn && !hasNativeAuditReason
   const totalWidth =
     columns.reduce((acc, col) => acc + estimateColumnWidth(col), 0) +
-    (renderExtraAuditColumn ? 280 : 0)
+    (renderExtraAuditColumn ? 300 : 0)
 
   return (
     <div
@@ -318,6 +425,8 @@ function VirtualizedTableView({
               const sortDir = header.column.getIsSorted()
               const isLast =
                 !renderExtraAuditColumn && idx === headerGroup.headers.length - 1
+              const isWideReason =
+                header.id === 'audit_reason' || header.id.includes('reason')
 
               return (
                 <button
@@ -328,6 +437,7 @@ function VirtualizedTableView({
                   className={[
                     'group flex cursor-pointer flex-col justify-center py-2.5 pl-4 text-left transition hover:bg-black/[0.025]',
                     isLast ? 'pr-6' : 'pr-4',
+                    isWideReason ? 'min-w-[260px]' : '',
                     isNum ? 'items-end text-right' : 'items-start text-left',
                   ].join(' ')}
                 >
@@ -354,8 +464,8 @@ function VirtualizedTableView({
 
           {renderExtraAuditColumn && (
             <div
-              style={{ width: '280px', flex: '1.2 0 280px' }}
-              className="flex flex-col justify-center py-2.5 pr-6 pl-4 text-left"
+              style={{ width: '300px', flex: '1.2 0 300px' }}
+              className="min-w-[260px] flex flex-col justify-center py-2.5 pr-6 pl-4 text-left"
             >
               <span className="text-[12px] font-medium text-[#6E6E73]">Audit Note</span>
               <span className="mt-0.5 font-mono text-[10px] text-[#86868B]">SIGNAL</span>
@@ -407,6 +517,9 @@ function VirtualizedTableView({
                   const isLast = !renderExtraAuditColumn && idx === cells.length - 1
                   const isMatchedStatus =
                     colId === 'reconcile_status' && String(rawVal) === 'MATCHED'
+                  const isWideReason =
+                    colId === 'audit_reason' || colId.includes('reason')
+                  const formatted = formatCellValue(colId, rawVal, fallbackCurrency)
 
                   return (
                     <div
@@ -416,6 +529,7 @@ function VirtualizedTableView({
                       className={[
                         'truncate py-2.5 pl-4',
                         isLast ? 'pr-6' : 'pr-4',
+                        isWideReason ? 'min-w-[260px]' : '',
                         isNum ? 'tabular-nums text-right' : 'text-left',
                         isAmt ? 'font-medium' : '',
                         colId === 'row_id' ? 'text-[#86868B]' : '',
@@ -425,15 +539,15 @@ function VirtualizedTableView({
                         isMatchedStatus ? 'font-medium text-[#027A48]' : '',
                       ].join(' ')}
                     >
-                      {formatCellValue(colId, rawVal, fallbackCurrency)}
+                      {formatted}
                     </div>
                   )
                 })}
 
                 {renderExtraAuditColumn && (
                   <div
-                    style={{ width: '280px', flex: '1.2 0 280px' }}
-                    className="truncate py-2.5 pr-6 pl-4 text-[12.5px]"
+                    style={{ width: '300px', flex: '1.2 0 300px' }}
+                    className="min-w-[260px] truncate py-2.5 pr-6 pl-4 text-[12.5px]"
                     title={highlight?.reason ?? ''}
                   >
                     {highlight ? (
@@ -494,10 +608,17 @@ export function DataGrid() {
   const redo = useGridStore((s) => s.redo)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const exportMenuRef = useRef<HTMLDivElement | null>(null)
   const [isDragging, setIsDragging] = useState(false)
   const [copiedRecipe, setCopiedRecipe] = useState(false)
   const [recipeMode, setRecipeMode] = useState<'sql' | 'json'>('sql')
   const [sqlBarOpen, setSqlBarOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [isExporting, setIsExporting] = useState(false)
+  const [autoChartsState, setAutoChartsState] = useState<{
+    key: string
+    bundle: AutoChartsBundle | null
+  }>({ key: '', bundle: null })
   const [sqlDraftState, setSqlDraftState] = useState<{
     tableKey: string
     value: string
@@ -518,6 +639,63 @@ export function DataGrid() {
     activeSourceMode === 'duckdb'
       ? currentSnapshot?.tableName ?? activeTableName
       : ''
+
+  const hasReconciliationTable =
+    reconciliationSummary !== null ||
+    loadedTables.some((t) => t.name === 'reconciliation_audit')
+
+  // Close Export dropdown on outside click
+  useEffect(() => {
+    if (!exportOpen) return
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(e.target as Node)
+      ) {
+        setExportOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', handlePointerDown)
+    return () => window.removeEventListener('mousedown', handlePointerDown)
+  }, [exportOpen])
+
+  // Compute local DuckDB GROUP BY charts whenever Charts tab is active on a DuckDB table
+  const chartCacheKey = `${activePhysicalTable}_${totalRowCount}`
+  useEffect(() => {
+    if (
+      activeTab !== 'charts' ||
+      activeSourceMode !== 'duckdb' ||
+      !activePhysicalTable
+    ) {
+      return
+    }
+    let cancelled = false
+    void computeAutoCharts(
+      activePhysicalTable,
+      activeTableName,
+      reconciliationSummary?.currency ?? null,
+    )
+      .then((bundle) => {
+        if (!cancelled) {
+          setAutoChartsState({ key: chartCacheKey, bundle })
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAutoChartsState({ key: chartCacheKey, bundle: null })
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activeTab,
+    activeSourceMode,
+    activePhysicalTable,
+    activeTableName,
+    chartCacheKey,
+    reconciliationSummary?.currency,
+  ])
 
   const defaultSqlForActive = activePhysicalTable
     ? `SELECT DISTINCT * FROM "${activePhysicalTable}"`
@@ -558,7 +736,6 @@ export function DataGrid() {
     return items
   }, [activeProfile])
 
-  // Fallback mock discrepancies for Phase 1 Demo Run
   const mockDiscrepancyRows = useMemo(() => {
     if (activeSourceMode !== 'mock') return []
     return gridRows.filter((row, index) => {
@@ -600,70 +777,36 @@ export function DataGrid() {
     return counts
   }, [discrepancies])
 
-  const chartMeta = useMemo(() => {
-    if (gridRows.length === 0) return { label: 'Value', data: [] }
-
-    const hasVarianceUsd = gridColumns.some((c) => c.name === 'variance_usd')
-    if (hasVarianceUsd) {
-      return {
-        label: 'Abs Variance ($)',
-        data: gridRows.slice(0, 20).map((row, index) => {
-          const id = typeof row.row_id === 'number' ? row.row_id : index + 1
-          const variance = Number(row.variance_usd ?? 0)
-          const hl = rowHighlights[id]
-          return {
-            name: String(row.tx_id ?? `Row ${id}`),
-            value: Math.abs(variance),
-            fill:
-              hl?.color === 'red'
-                ? '#D92D20'
-                : hl?.color === 'amber'
-                  ? '#D97706'
-                  : '#0071E3',
-          }
-        }),
-      }
-    }
-
-    const hasAuditVariance = gridColumns.some((c) => c.name === 'variance_amount')
-    if (hasAuditVariance) {
-      const flagged = gridRows
-        .filter((r) => String(r.reconcile_status ?? '') !== 'MATCHED')
-        .slice(0, 16)
-      const labelCol =
-        gridColumns.find((c) => c.name !== 'row_id' && !isNumericDuckType(c.type)) ??
-        gridColumns[1]
-      return {
-        label: 'Abs Variance',
-        data: flagged.map((row, idx) => {
-          const status = String(row.reconcile_status ?? '')
-          return {
-            name: String(row[labelCol?.name ?? 'row_id'] ?? `#${idx + 1}`).slice(0, 12),
-            value: Math.abs(Number(row.variance_amount ?? 0)),
-            fill: status === 'AMOUNT_VARIANCE' ? '#D97706' : '#D92D20',
-          }
-        }),
-      }
-    }
-
-    const numericCol = gridColumns.find(
-      (c) =>
-        isCurrencyColumn(c.name, reconciliationSummary?.currency) !== null ||
-        (isNumericDuckType(c.type) && c.name !== 'row_id'),
-    )
-    const labelCol =
-      gridColumns.find((c) => !isNumericDuckType(c.type)) ?? gridColumns[0]
-    if (!numericCol || !labelCol) return { label: 'Value', data: [] }
-
+  // Fallback chart for Phase 1 Mock Demo Run
+  const mockChartCard = useMemo<AutoChartCardData | null>(() => {
+    if (activeSourceMode !== 'mock' || gridRows.length === 0) return null
     return {
-      label: formatColumnLabel(numericCol.name),
-      data: gridRows.slice(0, 14).map((row, idx) => ({
-        name: String(row[labelCol.name] ?? `#${idx + 1}`).slice(0, 12),
-        value: Number(row[numericCol.name] ?? 0),
-        fill: '#0071E3',
-      })),
+      title: 'Settlement Variance',
+      subtitle: 'Absolute USD variance across demo transactions',
+      valueLabel: 'Abs Variance',
+      currency: 'USD',
+      data: gridRows.map((row, index) => {
+        const id = typeof row.row_id === 'number' ? row.row_id : index + 1
+        const variance = Number(row.variance_usd ?? 0)
+        const hl = rowHighlights[id]
+        return {
+          name: String(row.tx_id ?? `Row ${id}`),
+          value: Math.abs(variance),
+          fill:
+            hl?.color === 'red'
+              ? '#D92D20'
+              : hl?.color === 'amber'
+                ? '#D97706'
+                : '#0071E3',
+        }
+      }),
     }
-  }, [gridRows, gridColumns, rowHighlights, reconciliationSummary])
+  }, [activeSourceMode, gridRows, rowHighlights])
+
+  const activeAutoCharts =
+    activeSourceMode === 'duckdb' && autoChartsState.key === chartCacheKey
+      ? autoChartsState.bundle
+      : null
 
   const recipeSql = useMemo(() => {
     const sqlSnapshots = snapshotHistory.filter((s) => Boolean(s.sql))
@@ -789,10 +932,86 @@ export function DataGrid() {
     }
   }
 
+  const runExportAction = async (
+    kind: 'csv' | 'xlsx' | 'audit_workbook' | 'sql' | 'json',
+  ) => {
+    setExportOpen(false)
+    setIsExporting(true)
+    try {
+      const fallback = {
+        columns: gridColumns.map((c) => c.name),
+        rows: gridRows,
+      }
+      let message = ''
+
+      if (kind === 'csv') {
+        const res = await exportTableToCSV(
+          activePhysicalTable,
+          activeTableName || 'gridpilot_table',
+          fallback,
+        )
+        message = `Downloaded ${res.filename} (${res.rowCount.toLocaleString()} rows) locally.`
+      } else if (kind === 'xlsx') {
+        const res = await exportTableToXLSX(
+          activePhysicalTable,
+          activeTableName || 'gridpilot_table',
+          fallback,
+        )
+        message = `Downloaded ${res.filename} (${res.rowCount.toLocaleString()} rows) locally.`
+      } else if (kind === 'audit_workbook') {
+        const primarySourceTable =
+          loadedTables.find((t) => t.name !== 'reconciliation_audit')?.name ??
+          activeTableName
+        const snapshotsMap = useGridStore.getState().snapshotsByTable
+        const track = snapshotsMap[primarySourceTable]
+        const cleanedPhysical =
+          track && track.entries[track.index]
+            ? track.entries[track.index].tableName
+            : primarySourceTable
+
+        const res = await exportAuditWorkbookXLSX({
+          cleanedPhysicalTable: cleanedPhysical,
+          cleanedBaseName: primarySourceTable || 'gridpilot',
+          reconciliationTable: 'reconciliation_audit',
+          discrepancies,
+        })
+        message = `Downloaded multi-sheet ${res.filename} (${res.sheetCount} sheets) locally.`
+      } else if (kind === 'sql') {
+        const res = exportRecipeSQL(recipeSql, activeTableName)
+        message = `Downloaded ${res.filename} locally.`
+      } else {
+        const res = exportRecipeJSON(recipeJson)
+        message = `Downloaded ${res.filename} locally.`
+      }
+
+      dispatchOp(
+        {
+          type: 'addBannerAlert',
+          level: 'success',
+          text: `${message} 0 rows sent to cloud.`,
+        },
+        { record: false },
+      )
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Export failed'
+      dispatchOp(
+        {
+          type: 'addBannerAlert',
+          level: 'error',
+          text: `Export error: ${errMsg}`,
+        },
+        { record: false },
+      )
+    } finally {
+      setIsExporting(false)
+    }
+  }
+
   const busy = isLoadingFiles || isRunning || isReplaying
   const sourceTablesCount = loadedTables.filter(
     (t) => t.name !== 'reconciliation_audit',
   ).length
+  const canExport = gridRows.length > 0 || loadedTables.length > 0
 
   const totalAnomaliesAndDuplicates =
     (reconciliationSummary?.duplicatePayoutCount ?? 0) +
@@ -838,7 +1057,7 @@ export function DataGrid() {
       </AnimatePresence>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-black/[0.06] bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)]">
-        {/* Top Segmented Control + Snapshot Undo/Redo */}
+        {/* Top Segmented Control + Snapshot Undo/Redo + Export Center */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-black/[0.05] px-5 py-3.5">
           <div
             role="tablist"
@@ -917,6 +1136,95 @@ export function DataGrid() {
                 >
                   <Redo2 className="h-3.5 w-3.5" />
                 </button>
+              </div>
+            )}
+
+            {/* Minimal Apple-Style Export Dropdown Pill */}
+            {canExport && (
+              <div ref={exportMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setExportOpen((prev) => !prev)}
+                  disabled={isExporting || busy}
+                  aria-haspopup="menu"
+                  aria-expanded={exportOpen}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-[#F5F5F7] px-3.5 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0] disabled:opacity-45"
+                >
+                  {isExporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0071E3]" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5 text-[#6E6E73]" />
+                  )}
+                  <span>Export</span>
+                  <ChevronDown className="h-3 w-3 text-[#86868B]" />
+                </button>
+
+                <AnimatePresence>
+                  {exportOpen && (
+                    <motion.div
+                      role="menu"
+                      initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                      transition={{ duration: 0.14 }}
+                      className="absolute right-0 z-40 mt-2 w-60 overflow-hidden rounded-xl border border-black/[0.08] bg-white p-1.5 shadow-[0_12px_32px_rgba(0,0,0,0.12)]"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void runExportAction('csv')}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] text-[#1D1D1F] transition hover:bg-[#F5F5F7]"
+                      >
+                        <span>Download CSV (Active Table)</span>
+                        <span className="font-mono text-[10.5px] text-[#86868B]">.csv</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void runExportAction('xlsx')}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] text-[#1D1D1F] transition hover:bg-[#F5F5F7]"
+                      >
+                        <span>Download Excel</span>
+                        <span className="font-mono text-[10.5px] text-[#86868B]">.xlsx</span>
+                      </button>
+
+                      {hasReconciliationTable && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void runExportAction('audit_workbook')}
+                          className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] font-medium text-[#0071E3] transition hover:bg-[#0071E3]/8"
+                        >
+                          <span>Download Audit Workbook</span>
+                          <span className="font-mono text-[10.5px] opacity-80">3 sheets</span>
+                        </button>
+                      )}
+
+                      <div className="my-1 h-px bg-black/[0.06]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void runExportAction('sql')}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] text-[#1D1D1F] transition hover:bg-[#F5F5F7]"
+                      >
+                        <span>Download SQL Pipeline</span>
+                        <span className="font-mono text-[10.5px] text-[#86868B]">.sql</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => void runExportAction('json')}
+                        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 text-left text-[12.5px] text-[#1D1D1F] transition hover:bg-[#F5F5F7]"
+                      >
+                        <span>Download Audit Recipe</span>
+                        <span className="font-mono text-[10.5px] text-[#86868B]">.json</span>
+                      </button>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
               </div>
             )}
 
@@ -1554,65 +1862,24 @@ export function DataGrid() {
           )}
 
           {activeTab === 'charts' && (
-            <div className="flex flex-1 flex-col p-6">
-              <div className="mb-5">
-                <h2 className="text-[17px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
-                  {activeSourceMode === 'duckdb' && activeTableName
-                    ? `${activeTableName} Overview`
-                    : 'Settlement Variance'}
-                </h2>
-                <p className="mt-0.5 text-[13px] text-[#6E6E73]">
-                  {chartMeta.label} across top rows
-                </p>
-              </div>
-
-              {chartMeta.data.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center rounded-xl bg-[#F5F5F7]/70 text-[13.5px] text-[#6E6E73]">
-                  Load a local dataset or run Demo Run to view charts.
+            <div className="flex flex-1 flex-col overflow-auto bg-[#F9F9FB]/50 p-6">
+              {activeSourceMode === 'duckdb' && activeAutoCharts ? (
+                <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-2">
+                  <AnalyticsChartCard card={activeAutoCharts.primaryCard} />
+                  <AnalyticsChartCard card={activeAutoCharts.secondaryCard} />
+                </div>
+              ) : activeSourceMode === 'duckdb' && activePhysicalTable ? (
+                <div className="flex flex-1 items-center justify-center gap-2 text-[13px] text-[#6E6E73]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#0071E3]" />
+                  <span>Computing local DuckDB aggregations…</span>
+                </div>
+              ) : mockChartCard ? (
+                <div className="flex flex-1 flex-col">
+                  <AnalyticsChartCard card={mockChartCard} />
                 </div>
               ) : (
-                <div className="min-h-[260px] flex-1 pt-2">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={chartMeta.data}
-                      margin={{ top: 12, right: 16, left: 4, bottom: 8 }}
-                    >
-                      <CartesianGrid vertical={false} stroke="#EBEBF0" strokeDasharray="0" />
-                      <XAxis
-                        dataKey="name"
-                        axisLine={false}
-                        tickLine={false}
-                        tick={{ fill: '#86868B', fontSize: 12 }}
-                        dy={8}
-                      />
-                      <YAxis
-                        axisLine={false}
-                        tickLine={false}
-                        tick={{ fill: '#86868B', fontSize: 12 }}
-                      />
-                      <Tooltip
-                        cursor={{ fill: 'rgba(0, 113, 227, 0.04)' }}
-                        contentStyle={{
-                          backgroundColor: '#FFFFFF',
-                          border: '1px solid rgba(0, 0, 0, 0.06)',
-                          borderRadius: '12px',
-                          boxShadow: '0 8px 24px rgba(0, 0, 0, 0.08)',
-                          fontSize: '12.5px',
-                          color: '#1D1D1F',
-                        }}
-                      />
-                      <Bar
-                        dataKey="value"
-                        name={chartMeta.label}
-                        radius={[6, 6, 0, 0]}
-                        maxBarSize={44}
-                      >
-                        {chartMeta.data.map((entry, idx) => (
-                          <Cell key={`${entry.name}_${idx}`} fill={entry.fill} />
-                        ))}
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
+                <div className="flex flex-1 items-center justify-center rounded-xl bg-[#F5F5F7]/70 text-[13.5px] text-[#6E6E73]">
+                  Load a local dataset or run Demo Run to view aggregated analytics charts.
                 </div>
               )}
             </div>
@@ -1630,7 +1897,7 @@ export function DataGrid() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <div className="inline-flex rounded-lg bg-[#E8E8ED]/70 p-0.5 text-[12px] font-medium">
                     <button
                       type="button"
@@ -1671,9 +1938,27 @@ export function DataGrid() {
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5 text-[#6E6E73]" />
-                        <span>Copy {recipeMode === 'sql' ? 'SQL' : 'JSON'}</span>
+                        <span>Copy</span>
                       </>
                     )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void runExportAction('sql')}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#F5F5F7] px-3 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0]"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[#6E6E73]" />
+                    <span>Download .sql</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void runExportAction('json')}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-full bg-[#F5F5F7] px-3 py-1.5 text-[12.5px] font-medium text-[#1D1D1F] transition hover:bg-[#EBEBF0]"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[#6E6E73]" />
+                    <span>Download .json</span>
                   </button>
                 </div>
               </div>

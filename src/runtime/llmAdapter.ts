@@ -279,6 +279,9 @@ export async function chatCompletion(
     } catch {
       // Keep HTTP status fallback
     }
+    if (/model.*(not\s*found|does\s*not\s*exist|decommissioned|deprecated|invalid|unavailable)/i.test(detail)) {
+      detail = `${detail} — Open "API Key" and click "Load Available Models" to select an active model.`
+    }
     throw new Error(detail)
   }
 

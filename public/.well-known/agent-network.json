@@ -2,13 +2,21 @@
   "network": "gridpilot-pro",
   "version": "1.0.0",
   "name": "GridPilot Pro",
-  "description": "100% browser-native, zero-upload Agentic Data & Reconciliation Workbench powered by local DuckDB-WASM and typed UI mutation ops.",
+  "description": "100% browser-native, zero-upload Agentic Data & Reconciliation Workbench powered by in-browser DuckDB-WASM, immutable snapshot Undo/Redo, self-healing SQL, local Z-score anomaly auditing, and reproducible recipe/workbook export.",
   "entry_point": "orchestrator",
   "privacy": {
     "mode": "zero-upload-local",
     "raw_rows_sent_to_cloud": 0,
     "execution_engine": "duckdb-wasm",
-    "credential_storage": "sessionStorage"
+    "credential_storage": "sessionStorage",
+    "llm_boundary": "schema-metadata-and-5-masked-samples-only"
+  },
+  "capabilities": {
+    "local_ingestion": ["csv", "tsv", "xlsx", "xls", "json", "parquet"],
+    "immutable_snapshots": true,
+    "deterministic_replay": true,
+    "self_healing_sql_retries": 2,
+    "export_formats": ["csv", "xlsx", "audit_workbook_xlsx", "sql_pipeline", "json_recipe"]
   },
   "interfaces": {
     "webmcp": true,
@@ -18,26 +26,26 @@
   "agents": {
     "profiler": {
       "name": "Schema & PII Profiler",
-      "role": "Inspects local tables, computes zero-leakage column statistics, and scrubs sensitive PII in-browser.",
-      "instructions": "Profile local DuckDB tables using metadata summaries only. Identify null ratios, schema anomalies, and PII columns (email, phone, SSN, payment IDs) and apply deterministic local masking before downstream analysis.",
+      "role": "Profiles local DuckDB-WASM tables with zero LLM calls, detects PII & format issues, and runs undoable local PII masking.",
+      "instructions": "Profile local DuckDB tables deterministically inside browser memory. Identify nulls, exact/ID duplicates, mixed date formats, whitespace anomalies, and PII columns (email, phone, person_name, PAN, Aadhaar, SSN), and mask sensitive fields via immutable SQL snapshots.",
       "tools": ["profile_data", "scrub_pii"]
     },
     "sql_architect": {
       "name": "Self-Healing SQL Architect",
-      "role": "Authors and repairs local DuckDB SQL transformations for table cleaning and multi-file reconciliation.",
-      "instructions": "Generate ANSI/DuckDB SQL for deduplication, type normalization, and multi-table key/fuzzy reconciliation. Never request raw rows; rely strictly on column profiles and repair SQL automatically on engine errors.",
+      "role": "Generates read-only DuckDB SELECT transforms from schema metadata only, auto-heals SQL errors (up to 2 retries), and reconciles multi-file ledgers.",
+      "instructions": "Author ANSI/DuckDB SQL for deduplication, date standardization, table cleaning, and multi-table FULL OUTER JOIN reconciliation with fee-aware variance math. Never request raw rows; rely strictly on column profiles and repair SQL automatically on DuckDB errors.",
       "tools": ["clean_table", "reconcile_files"]
     },
     "auditor": {
-      "name": "Anomaly & Reconciliation Auditor",
-      "role": "Flags statistical outliers, duplicate payouts, and ledger-to-bank variances with row-level highlights.",
-      "instructions": "Evaluate reconciled tables for settlement variances, duplicate transactions, and statistical outliers (z-score / IQR). Emit color-coded highlightRows UI operations with concise, auditable explanations.",
+      "name": "Statistical Anomaly Auditor",
+      "role": "Runs local DuckDB Z-score / IQR outlier detection and duplicate ID audits, highlighting flagged rows with auditable explanations.",
+      "instructions": "Scan numeric columns via DuckDB AVG()/STDDEV_SAMP() (|z| >= 2.5 with IQR fallback) and flag duplicate primary/transaction IDs. Emit color-coded highlightRows and setDiscrepancyReport UI operations with jump-to-row inspection.",
       "tools": ["detect_anomalies", "reconcile_files"]
     },
     "visualizer": {
-      "name": "Chart & Recipe Visualizer",
-      "role": "Builds visual variance summaries and exports reproducible SQL/JSON audit recipes.",
-      "instructions": "Summarize audit findings into chart-ready aggregations and package every applied transformation into a deterministic, portable SQL + JSON recipe.",
+      "name": "Analytics & Export Visualizer",
+      "role": "Generates DuckDB GROUP BY visual breakdowns and exports local CSV, XLSX, Multi-Sheet Audit Workbooks, SQL pipelines, and JSON recipes.",
+      "instructions": "Compute local aggregated visual summaries (category totals, reconciliation status breakdown, outlier distribution) and package every executed snapshot and audit query into portable SQL, JSON, CSV, and Excel artifacts.",
       "tools": ["export_recipe"]
     }
   },
@@ -45,31 +53,31 @@
     {
       "name": "profile_data",
       "agent": "profiler",
-      "description": "Profile a local table's schema, null percentages, distinct counts, and potential PII columns without sending raw rows to any remote server.",
+      "description": "Deterministically profile a local DuckDB-WASM table (null %, distincts, numeric min/max/avg, duplicates, mixed dates, whitespace, and PII columns) with 0 cloud uploads and 0 LLM calls.",
       "parameters": {
         "type": "object",
         "properties": {
           "tableName": {
             "type": "string",
-            "description": "Name of the local table to profile."
+            "description": "Name of the local DuckDB table to profile."
           },
           "detectPii": {
             "type": "boolean",
-            "description": "Whether to run local regex PII classification on string columns.",
+            "description": "Whether to run local regex + heuristic PII classification.",
             "default": true
           }
         },
         "required": ["tableName"]
       },
       "ui_effects": {
-        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "ops": ["addAgentLog", "addBannerAlert"],
         "targetTab": "grid"
       }
     },
     {
       "name": "scrub_pii",
       "agent": "profiler",
-      "description": "Mask or redact detected PII fields (emails, phones, SSNs, card numbers) locally in the browser engine.",
+      "description": "Mask detected PII columns (emails, phones, names, PAN/Aadhaar/SSN) locally inside DuckDB-WASM via an immutable, undoable snapshot.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -80,7 +88,7 @@
           "columns": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "List of column names to mask locally."
+            "description": "Optional list of column names to mask locally."
           },
           "strategy": {
             "type": "string",
@@ -88,17 +96,17 @@
             "default": "mask"
           }
         },
-        "required": ["tableName", "columns"]
+        "required": ["tableName"]
       },
       "ui_effects": {
-        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "ops": ["addAgentLog", "addBannerAlert"],
         "targetTab": "grid"
       }
     },
     {
       "name": "clean_table",
       "agent": "sql_architect",
-      "description": "Clean and normalize a local table (trim whitespace, standardize currency/dates, remove exact duplicates) using local DuckDB SQL.",
+      "description": "Clean, deduplicate, or transform a local table via deterministic SQL or self-healing BYOK DuckDB SELECT generation creating an immutable snapshot.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -118,84 +126,80 @@
         "required": ["tableName"]
       },
       "ui_effects": {
-        "ops": ["setMockPreviewData", "addAgentLog", "addBannerAlert"],
+        "ops": ["addAgentLog", "addBannerAlert"],
         "targetTab": "grid"
       }
     },
     {
       "name": "reconcile_files",
       "agent": "sql_architect",
-      "description": "Reconcile two local tables (e.g. bank statement vs. internal ledger) on a join key and tolerance threshold to surface matched and mismatched rows.",
+      "description": "Reconcile two local DuckDB tables via FULL OUTER JOIN with auto-inferred join keys and fee-aware variance math, materializing reconciliation_audit.",
       "parameters": {
         "type": "object",
         "properties": {
           "leftTable": {
             "type": "string",
-            "description": "Primary ledger or source table."
+            "description": "Primary ledger or order table."
           },
           "rightTable": {
             "type": "string",
-            "description": "Counterparty or settlement table."
+            "description": "Counterparty settlement or payout table."
           },
           "joinKey": {
             "type": "string",
-            "description": "Column used to match records across tables."
+            "description": "Shared ID column used to join records."
           },
-          "toleranceUsd": {
+          "tolerance": {
             "type": "number",
             "description": "Maximum allowed absolute variance before flagging a discrepancy.",
-            "default": 0.01
+            "default": 1.0
           }
         },
-        "required": ["leftTable", "rightTable", "joinKey"]
+        "required": ["leftTable", "rightTable"]
       },
       "ui_effects": {
-        "ops": ["setActiveTab", "highlightRows", "addAgentLog", "addBannerAlert"],
+        "ops": ["setDiscrepancyReport", "highlightRows", "setActiveTab", "addAgentLog", "addBannerAlert"],
         "targetTab": "discrepancies"
       }
     },
     {
       "name": "detect_anomalies",
       "agent": "auditor",
-      "description": "Run local statistical anomaly detection (z-score outliers, duplicate payouts, negative reversals) and highlight affected rows.",
+      "description": "Run local DuckDB statistical anomaly detection (Z-score >= 2.5 with IQR fallback) and duplicate primary/transaction ID scanning.",
       "parameters": {
         "type": "object",
         "properties": {
           "tableName": {
             "type": "string",
-            "description": "Table to audit."
-          },
-          "amountColumn": {
-            "type": "string",
-            "description": "Numeric column to analyze for outliers."
+            "description": "Local DuckDB table to audit."
           },
           "zScoreThreshold": {
             "type": "number",
-            "description": "Z-score threshold for high-severity flags.",
-            "default": 3.0
+            "description": "Z-score threshold for outlier flagging.",
+            "default": 2.5
           }
         },
-        "required": ["tableName", "amountColumn"]
+        "required": ["tableName"]
       },
       "ui_effects": {
-        "ops": ["setActiveTab", "highlightRows", "addAgentLog", "addBannerAlert"],
+        "ops": ["setDiscrepancyReport", "highlightRows", "addAgentLog", "addBannerAlert"],
         "targetTab": "grid"
       }
     },
     {
       "name": "export_recipe",
       "agent": "visualizer",
-      "description": "Package all executed cleaning, scrubbing, and reconciliation steps into a deterministic, auditable SQL + JSON recipe.",
+      "description": "Export cleaned tables, Multi-Sheet Audit Workbooks (.xlsx), reproducible DuckDB SQL pipelines (.sql), and structured JSON audit recipes locally.",
       "parameters": {
         "type": "object",
         "properties": {
           "tableName": {
             "type": "string",
-            "description": "Final table name associated with the recipe."
+            "description": "Active table associated with the export."
           },
           "format": {
             "type": "string",
-            "enum": ["json", "sql_recipe", "csv"],
+            "enum": ["csv", "xlsx", "audit_workbook", "sql_recipe", "json"],
             "default": "sql_recipe"
           }
         },

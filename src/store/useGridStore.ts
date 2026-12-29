@@ -61,6 +61,14 @@ export interface AgentNetworkSpec {
     raw_rows_sent_to_cloud: number
     execution_engine: string
     credential_storage?: string
+    llm_boundary?: string
+  }
+  capabilities?: {
+    local_ingestion: string[]
+    immutable_snapshots: boolean
+    deterministic_replay: boolean
+    self_healing_sql_retries: number
+    export_formats: string[]
   }
   interfaces: {
     webmcp: boolean
@@ -146,7 +154,9 @@ interface GridStoreState {
   snapshotHistory: SnapshotEntry[]
   historyIndex: number
 
-  // Phase 4 Reconciliation & Anomaly Audit state
+  // Phase 4 & 5 Reconciliation & Anomaly Audit state
+  reconciliationDiscrepancies: DiscrepancyItem[]
+  anomalyDiscrepancies: DiscrepancyItem[]
   discrepancies: DiscrepancyItem[]
   reconciliationSummary: ReconciliationSummary | null
   anomalySummary: AnomalySummary | null
@@ -182,8 +192,9 @@ interface GridStoreState {
     label?: string,
     options?: { silentLog?: boolean; rethrow?: boolean },
   ) => Promise<{ snapshot: SnapshotEntry; result: DuckDBQueryResult } | null>
-  undo: () => Promise<void>
-  redo: () => Promise<void>
+  undo: () => Promise<SnapshotEntry | null>
+  redo: () => Promise<SnapshotEntry | null>
+  rollbackToSnapshotIndex: (targetIndex: number) => Promise<SnapshotEntry | null>
   setTableProfile: (physicalTableName: string, profile: TableProfile) => void
   clearTableError: () => void
 
@@ -270,6 +281,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
   snapshotHistory: [],
   historyIndex: -1,
 
+  reconciliationDiscrepancies: [],
+  anomalyDiscrepancies: [],
   discrepancies: [],
   reconciliationSummary: null,
   anomalySummary: null,
@@ -404,19 +417,49 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         }
 
         case 'setDiscrepancyReport': {
-          const nextDiscrepancies =
-            op.mode === 'replace'
-              ? op.discrepancies
-              : [
-                  ...state.discrepancies.filter(
-                    (existing) =>
-                      !op.discrepancies.some((incoming) => incoming.id === existing.id),
-                  ),
-                  ...op.discrepancies,
-                ]
+          const isReconcileUpdate =
+            op.reconciliationSummary !== undefined ||
+            op.discrepancies.some((d) => d.id.startsWith('rec_'))
+          const isAnomalyUpdate =
+            op.anomalySummary !== undefined ||
+            op.discrepancies.some((d) => d.id.startsWith('anom_'))
+
+          let nextReconcile = state.reconciliationDiscrepancies
+          let nextAnomalies = state.anomalyDiscrepancies
+
+          if (op.mode === 'replace') {
+            if (isReconcileUpdate && !isAnomalyUpdate) {
+              nextReconcile = op.discrepancies
+            } else if (isAnomalyUpdate && !isReconcileUpdate) {
+              nextAnomalies = op.discrepancies
+            } else {
+              nextReconcile = op.discrepancies.filter((d) => d.id.startsWith('rec_'))
+              nextAnomalies = op.discrepancies.filter((d) => !d.id.startsWith('rec_'))
+            }
+          } else {
+            // Merge mode: preserve both reconciliation and anomaly slices cleanly
+            const incomingReconcile = op.discrepancies.filter((d) =>
+              d.id.startsWith('rec_'),
+            )
+            const incomingAnomalies = op.discrepancies.filter(
+              (d) => !d.id.startsWith('rec_'),
+            )
+            if (incomingReconcile.length > 0 || op.reconciliationSummary !== undefined) {
+              nextReconcile = incomingReconcile
+            }
+            if (incomingAnomalies.length > 0 || op.anomalySummary !== undefined) {
+              const targetTable = op.anomalySummary?.tableName
+              const preservedOtherTables = targetTable
+                ? nextAnomalies.filter((item) => item.tableName !== targetTable)
+                : []
+              nextAnomalies = [...preservedOtherTables, ...incomingAnomalies]
+            }
+          }
 
           return {
-            discrepancies: nextDiscrepancies,
+            reconciliationDiscrepancies: nextReconcile,
+            anomalyDiscrepancies: nextAnomalies,
+            discrepancies: [...nextReconcile, ...nextAnomalies],
             reconciliationSummary:
               op.reconciliationSummary !== undefined
                 ? op.reconciliationSummary
@@ -440,6 +483,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       banners: [],
       highlightedRows: {},
       rowHighlights: {},
+      reconciliationDiscrepancies: [],
+      anomalyDiscrepancies: [],
       discrepancies: [],
       reconciliationSummary: null,
       anomalySummary: null,
@@ -483,6 +528,8 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       lastQueryMs: null,
       snapshotHistory: [],
       historyIndex: -1,
+      reconciliationDiscrepancies: [],
+      anomalyDiscrepancies: [],
       discrepancies: [],
       reconciliationSummary: null,
       anomalySummary: null,
@@ -633,6 +680,12 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
       mockColumns: [],
       highlightedRows: {},
       rowHighlights: {},
+      reconciliationDiscrepancies: [],
+      anomalyDiscrepancies: [],
+      discrepancies: [],
+      reconciliationSummary: null,
+      anomalySummary: null,
+      activeDiscrepancyFilter: 'all',
     })
     const startedAt = performance.now()
 
@@ -913,15 +966,16 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
     }
   },
 
-  undo: async () => {
+  rollbackToSnapshotIndex: async (targetIndex: number) => {
     const state = get()
-    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return null
     const baseTable = state.activeTableName
     const track = state.snapshotsByTable[baseTable]
-    if (!track || track.index <= 0) return
+    if (!track || targetIndex < 0 || targetIndex >= track.entries.length) {
+      return null
+    }
 
-    const nextIndex = track.index - 1
-    const targetSnap = track.entries[nextIndex]
+    const targetSnap = track.entries[targetIndex]
     set({ isLoadingFiles: true, tableError: null })
 
     try {
@@ -937,53 +991,34 @@ export const useGridStore = create<GridStoreState>((set, get) => ({
         lastQueryMs: result.durationMs,
         snapshotsByTable: {
           ...prev.snapshotsByTable,
-          [baseTable]: { ...track, index: nextIndex },
+          [baseTable]: { ...track, index: targetIndex },
         },
         snapshotHistory: track.entries,
-        historyIndex: nextIndex,
+        historyIndex: targetIndex,
         isLoadingFiles: false,
         tableError: null,
       }))
+      return targetSnap
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Undo snapshot failed'
+      const msg = err instanceof Error ? err.message : 'Snapshot rollback failed'
       set({ isLoadingFiles: false, tableError: msg })
+      return null
     }
+  },
+
+  undo: async () => {
+    const state = get()
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return null
+    const track = state.snapshotsByTable[state.activeTableName]
+    if (!track || track.index <= 0) return null
+    return get().rollbackToSnapshotIndex(track.index - 1)
   },
 
   redo: async () => {
     const state = get()
-    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return
-    const baseTable = state.activeTableName
-    const track = state.snapshotsByTable[baseTable]
-    if (!track || track.index >= track.entries.length - 1) return
-
-    const nextIndex = track.index + 1
-    const targetSnap = track.entries[nextIndex]
-    set({ isLoadingFiles: true, tableError: null })
-
-    try {
-      const result = await queryRows(targetSnap.tableName)
-      set((prev) => ({
-        activeRowCountsByTable: {
-          ...prev.activeRowCountsByTable,
-          [baseTable]: result.totalRows,
-        },
-        gridColumns: result.columns,
-        gridRows: result.rows,
-        totalRowCount: result.totalRows,
-        lastQueryMs: result.durationMs,
-        snapshotsByTable: {
-          ...prev.snapshotsByTable,
-          [baseTable]: { ...track, index: nextIndex },
-        },
-        snapshotHistory: track.entries,
-        historyIndex: nextIndex,
-        isLoadingFiles: false,
-        tableError: null,
-      }))
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Redo snapshot failed'
-      set({ isLoadingFiles: false, tableError: msg })
-    }
+    if (state.activeSourceMode !== 'duckdb' || !state.activeTableName) return null
+    const track = state.snapshotsByTable[state.activeTableName]
+    if (!track || track.index >= track.entries.length - 1) return null
+    return get().rollbackToSnapshotIndex(track.index + 1)
   },
 }))

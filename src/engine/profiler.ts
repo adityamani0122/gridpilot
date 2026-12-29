@@ -374,3 +374,328 @@ export function buildDeduplicateSQL(
   }
   return `SELECT DISTINCT * FROM ${quotedTable}`
 }
+
+// ============================================================================
+// PHASE 5: LOCAL DUCKDB AUTO-CHARTS AGGREGATION ENGINE (GROUP BY)
+// ============================================================================
+
+export interface AutoChartPoint {
+  name: string
+  value: number
+  fill: string
+  secondaryText?: string
+}
+
+export interface AutoChartCardData {
+  title: string
+  subtitle: string
+  valueLabel: string
+  currency: 'INR' | 'USD' | null
+  isCount?: boolean
+  data: AutoChartPoint[]
+}
+
+export interface AutoChartsBundle {
+  tableName: string
+  primaryCard: AutoChartCardData
+  secondaryCard: AutoChartCardData
+}
+
+function detectCurrencyFromColumns(cols: ColumnMeta[]): 'INR' | 'USD' | null {
+  const joined = cols.map((c) => c.name.toLowerCase()).join(' ')
+  if (joined.includes('inr')) return 'INR'
+  if (joined.includes('usd')) return 'USD'
+  return null
+}
+
+function formatReconcileLabel(status: string): { label: string; color: string } {
+  switch (status) {
+    case 'MATCHED':
+      return { label: 'Matched', color: '#10B981' }
+    case 'MISSING_IN_PAYOUTS':
+      return { label: 'Missing', color: '#D92D20' }
+    case 'AMOUNT_VARIANCE':
+      return { label: 'Variance', color: '#D97706' }
+    case 'DUPLICATE_PAYOUT':
+      return { label: 'Duplicate', color: '#B42318' }
+    case 'ORPHAN_IN_PAYOUTS':
+      return { label: 'Orphan', color: '#7C3AED' }
+    default:
+      return { label: status, color: '#0071E3' }
+  }
+}
+
+function prettifyColumn(name: string): string {
+  return name
+    .replace(/_inr$/i, ' (INR)')
+    .replace(/_usd$/i, ' (USD)')
+    .replace(/_/g, ' ')
+    .replace(/\b(id|utr|pii|inr|usd)\b/gi, (m) => m.toUpperCase())
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+}
+
+export async function computeAutoCharts(
+  physicalTableName: string,
+  logicalTableName: string,
+  fallbackCurrency: 'INR' | 'USD' | null = null,
+): Promise<AutoChartsBundle> {
+  const quoted = quoteIdent(physicalTableName)
+  const meta = await queryRows(physicalTableName, 1, 0)
+  const columns = meta.columns
+  const currency = detectCurrencyFromColumns(columns) ?? fallbackCurrency
+
+  // Mode A: Reconciliation Audit table -> Breakdown + Top Discrepancy Variances
+  const isReconciliationAudit =
+    logicalTableName === 'reconciliation_audit' ||
+    (columns.some((c) => c.name === 'reconcile_status') &&
+      columns.some((c) => c.name === 'variance_amount'))
+
+  if (isReconciliationAudit) {
+    const keyCol =
+      columns.find(
+        (c) =>
+          c.name !== 'row_id' &&
+          c.name !== 'reconcile_status' &&
+          c.name !== 'audit_reason' &&
+          !isNumericSqlType(c.type),
+      )?.name ?? 'row_id'
+
+    const [breakdownRes, topVarRes] = await Promise.all([
+      executeSQL(`
+        SELECT
+          CAST(reconcile_status AS VARCHAR) AS status_key,
+          COUNT(*) AS row_count,
+          ROUND(SUM(ABS(COALESCE(variance_amount, 0))), 2) AS total_abs_var
+        FROM ${quoted}
+        GROUP BY 1
+        ORDER BY row_count DESC
+      `),
+      executeSQL(`
+        SELECT
+          CAST(${quoteIdent(keyCol)} AS VARCHAR) AS item_key,
+          ROUND(ABS(COALESCE(variance_amount, 0)), 2) AS abs_var,
+          ROUND(COALESCE(variance_amount, 0), 2) AS signed_var,
+          CAST(reconcile_status AS VARCHAR) AS status_key
+        FROM ${quoted}
+        WHERE reconcile_status != 'MATCHED'
+        ORDER BY abs_var DESC
+        LIMIT 12
+      `),
+    ])
+
+    const primaryData: AutoChartPoint[] = breakdownRes.rows.map((r) => {
+      const status = String(r.status_key ?? '')
+      const styled = formatReconcileLabel(status)
+      return {
+        name: styled.label,
+        value: Number(r.row_count ?? 0),
+        fill: styled.color,
+      }
+    })
+
+    const secondaryData: AutoChartPoint[] = topVarRes.rows.map((r) => {
+      const status = String(r.status_key ?? '')
+      const styled = formatReconcileLabel(status)
+      const signed = Number(r.signed_var ?? 0)
+      return {
+        name: String(r.item_key ?? ''),
+        value: Number(r.abs_var ?? 0),
+        fill: styled.color,
+        secondaryText: `${styled.label} (${signed >= 0 ? '+' : ''}${signed.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`,
+      }
+    })
+
+    return {
+      tableName: logicalTableName,
+      primaryCard: {
+        title: 'Reconciliation Breakdown',
+        subtitle: 'Row count by audit status (DuckDB GROUP BY)',
+        valueLabel: 'Rows',
+        currency: null,
+        isCount: true,
+        data: primaryData,
+      },
+      secondaryCard: {
+        title: 'Top Discrepancy Variances',
+        subtitle: `Highest absolute variance by ${prettifyColumn(keyCol)}`,
+        valueLabel: 'Abs Variance',
+        currency,
+        data: secondaryData,
+      },
+    }
+  }
+
+  // Mode B: General Dataset -> Category Breakdown + Top 12 Records & Outliers
+  const numericCol =
+    columns.find(
+      (c) =>
+        isNumericSqlType(c.type) &&
+        !/^row_id$|^id$|_id$/i.test(c.name) &&
+        /amount|total|settled|revenue|value|price|balance/i.test(c.name),
+    ) ??
+    columns.find(
+      (c) => isNumericSqlType(c.type) && !/^row_id$|^id$|_id$/i.test(c.name),
+    )
+
+  const stringCols = columns.filter(
+    (c) =>
+      isStringSqlType(c.type) &&
+      !/email|phone|utr|name|date|id$/i.test(c.name),
+  )
+
+  const preferredCatOrder = [
+    'city',
+    'payment_method',
+    'department',
+    'category',
+    'merchant',
+    'settlement_status',
+    'status',
+  ]
+
+  let chosenCatCol: string | null = null
+  const orderedCandidates = [
+    ...preferredCatOrder
+      .map((name) => stringCols.find((c) => c.name.toLowerCase() === name))
+      .filter((c): c is ColumnMeta => Boolean(c)),
+    ...stringCols.filter(
+      (c) => !preferredCatOrder.includes(c.name.toLowerCase()),
+    ),
+  ]
+
+  for (const candidate of orderedCandidates) {
+    const distinctRes = await executeSQL(
+      `SELECT COUNT(DISTINCT TRIM(CAST(${quoteIdent(candidate.name)} AS VARCHAR))) AS d_cnt FROM ${quoted}`,
+    )
+    const dCnt = Number(distinctRes.rows[0]?.d_cnt ?? 0)
+    if (dCnt >= 2 && dCnt <= 20) {
+      chosenCatCol = candidate.name
+      break
+    }
+  }
+  if (!chosenCatCol && orderedCandidates.length > 0) {
+    chosenCatCol = orderedCandidates[0].name
+  }
+
+  const keyLabelCol =
+    columns.find((c) =>
+      ['order_id', 'payout_id', 'tx_id', 'invoice_id', 'id'].includes(
+        c.name.toLowerCase(),
+      ),
+    )?.name ??
+    columns.find((c) => /_id$/i.test(c.name) && c.name.toLowerCase() !== 'row_id')
+      ?.name ??
+    columns[0]?.name
+
+  let primaryData: AutoChartPoint[] = []
+  let primaryTitle = 'Category Breakdown'
+  let primarySubtitle = 'Aggregated locally via DuckDB GROUP BY'
+  let primaryIsCount = false
+
+  if (chosenCatCol && numericCol) {
+    const qCat = quoteIdent(chosenCatCol)
+    const qNum = quoteIdent(numericCol.name)
+    const catRes = await executeSQL(`
+      SELECT
+        UPPER(LEFT(TRIM(CAST(${qCat} AS VARCHAR)), 1)) || LOWER(SUBSTRING(TRIM(CAST(${qCat} AS VARCHAR)), 2)) AS cat_label,
+        ROUND(SUM(CAST(${qNum} AS DOUBLE)), 2) AS total_val,
+        COUNT(*) AS row_cnt
+      FROM ${quoted}
+      WHERE ${qCat} IS NOT NULL AND TRIM(CAST(${qCat} AS VARCHAR)) != ''
+      GROUP BY 1
+      ORDER BY total_val DESC
+      LIMIT 10
+    `)
+    primaryTitle = `Total ${prettifyColumn(numericCol.name)} by ${prettifyColumn(chosenCatCol)}`
+    primarySubtitle = 'Normalized & aggregated via DuckDB GROUP BY'
+    primaryData = catRes.rows.map((r) => ({
+      name: String(r.cat_label ?? ''),
+      value: Number(r.total_val ?? 0),
+      fill: '#0071E3',
+      secondaryText: `${Number(r.row_cnt ?? 0).toLocaleString()} rows`,
+    }))
+  } else if (chosenCatCol) {
+    const qCat = quoteIdent(chosenCatCol)
+    const catRes = await executeSQL(`
+      SELECT
+        UPPER(LEFT(TRIM(CAST(${qCat} AS VARCHAR)), 1)) || LOWER(SUBSTRING(TRIM(CAST(${qCat} AS VARCHAR)), 2)) AS cat_label,
+        COUNT(*) AS row_cnt
+      FROM ${quoted}
+      WHERE ${qCat} IS NOT NULL
+      GROUP BY 1
+      ORDER BY row_cnt DESC
+      LIMIT 10
+    `)
+    primaryTitle = `Rows by ${prettifyColumn(chosenCatCol)}`
+    primarySubtitle = 'Aggregated locally via DuckDB GROUP BY'
+    primaryIsCount = true
+    primaryData = catRes.rows.map((r) => ({
+      name: String(r.cat_label ?? ''),
+      value: Number(r.row_cnt ?? 0),
+      fill: '#0071E3',
+    }))
+  }
+
+  let secondaryData: AutoChartPoint[] = []
+  let secondaryTitle = 'Top Records & Outliers'
+  let secondarySubtitle = 'Top 12 values (statistical outliers highlighted in coral)'
+
+  if (numericCol && keyLabelCol) {
+    const qNum = quoteIdent(numericCol.name)
+    const qKey = quoteIdent(keyLabelCol)
+    const topRes = await executeSQL(`
+      WITH stats AS (
+        SELECT
+          AVG(CAST(${qNum} AS DOUBLE)) AS mean_val,
+          STDDEV_SAMP(CAST(${qNum} AS DOUBLE)) AS std_val
+        FROM ${quoted}
+        WHERE ${qNum} IS NOT NULL
+      )
+      SELECT
+        CAST(t.${qKey} AS VARCHAR) AS rec_key,
+        ROUND(CAST(t.${qNum} AS DOUBLE), 2) AS rec_val,
+        CASE
+          WHEN s.std_val IS NOT NULL AND s.std_val > 0
+            THEN ROUND((CAST(t.${qNum} AS DOUBLE) - s.mean_val) / s.std_val, 2)
+          ELSE 0
+        END AS z_score
+      FROM ${quoted} t
+      CROSS JOIN stats s
+      WHERE t.${qNum} IS NOT NULL
+      ORDER BY rec_val DESC
+      LIMIT 12
+    `)
+
+    secondaryTitle = `Top 12 by ${prettifyColumn(numericCol.name)}`
+    secondarySubtitle = 'Coral bars indicate |z| ≥ 2.5 statistical outliers'
+    secondaryData = topRes.rows.map((r) => {
+      const z = Number(r.z_score ?? 0)
+      const isOutlier = Math.abs(z) >= 2.5
+      return {
+        name: String(r.rec_key ?? '').slice(0, 12),
+        value: Number(r.rec_val ?? 0),
+        fill: isOutlier ? '#D92D20' : '#0071E3',
+        secondaryText: isOutlier ? `Outlier (z = +${z.toFixed(1)}σ)` : `z = ${z >= 0 ? '+' : ''}${z.toFixed(1)}σ`,
+      }
+    })
+  }
+
+  return {
+    tableName: logicalTableName,
+    primaryCard: {
+      title: primaryTitle,
+      subtitle: primarySubtitle,
+      valueLabel: primaryIsCount ? 'Rows' : prettifyColumn(numericCol?.name ?? 'Value'),
+      currency: primaryIsCount ? null : currency,
+      isCount: primaryIsCount,
+      data: primaryData,
+    },
+    secondaryCard: {
+      title: secondaryTitle,
+      subtitle: secondarySubtitle,
+      valueLabel: prettifyColumn(numericCol?.name ?? 'Value'),
+      currency,
+      data: secondaryData,
+    },
+  }
+}

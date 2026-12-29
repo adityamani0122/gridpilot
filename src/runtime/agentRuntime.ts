@@ -39,6 +39,16 @@ const AgentNetworkSpecSchema = z.object({
       raw_rows_sent_to_cloud: z.number(),
       execution_engine: z.string(),
       credential_storage: z.string().optional(),
+      llm_boundary: z.string().optional(),
+    })
+    .optional(),
+  capabilities: z
+    .object({
+      local_ingestion: z.array(z.string()),
+      immutable_snapshots: z.boolean(),
+      deterministic_replay: z.boolean(),
+      self_healing_sql_retries: z.number(),
+      export_formats: z.array(z.string()),
     })
     .optional(),
   interfaces: z.object({
@@ -1480,6 +1490,141 @@ function specToOpenAITools(spec: AgentNetworkSpec | null): OpenAIToolDefinition[
   }))
 }
 
+async function handleNaturalLanguageRollback(instruction: string): Promise<boolean> {
+  const store = useGridStore.getState()
+  if (store.activeSourceMode !== 'duckdb' || !store.activeTableName) return false
+
+  const lower = instruction.toLowerCase()
+  const isPiiRevert =
+    /\b(revert|undo|remove|rollback|roll\s*back|unmask|restore)\b.*\b(pii|mask|masked|masking|redact|redaction|original)\b|\bunmask\b/i.test(
+      lower,
+    )
+  const isRedo = /\b(redo|re-?apply|step\s*forward)\b/i.test(lower)
+  const isGeneralUndo =
+    !isPiiRevert &&
+    !isRedo &&
+    /\b(undo|revert|rollback|roll\s*back|restore\s*original|previous\s*version|go\s*back)\b/i.test(
+      lower,
+    )
+
+  if (!isPiiRevert && !isRedo && !isGeneralUndo) return false
+
+  const history = store.snapshotHistory
+  const currentIdx = store.historyIndex
+
+  if (isPiiRevert) {
+    if (history.length <= 1 || currentIdx <= 0) {
+      dispatchOp(
+        {
+          type: 'addAgentLog',
+          agent: 'orchestrator',
+          status: 'info',
+          toolName: 'snapshot_rollback',
+          message: `"${store.activeTableName}" is already at snapshot v0 (unmasked original).`,
+          timestamp: nowTime(),
+        },
+        { record: false },
+      )
+      return true
+    }
+
+    // Find the snapshot immediately before the masking step, or fall back to v0
+    let targetIdx = 0
+    for (let i = currentIdx; i >= 1; i -= 1) {
+      if (/mask(ed)?\s*pii|scrub/i.test(history[i].label)) {
+        targetIdx = i - 1
+        break
+      }
+    }
+
+    const restored = await store.rollbackToSnapshotIndex(targetIdx)
+    if (restored) {
+      const refreshedProfile = await profileTable(
+        restored.tableName,
+        store.activeTableName,
+      )
+      useGridStore.getState().setTableProfile(restored.tableName, refreshedProfile)
+
+      dispatchOp({
+        type: 'addAgentLog',
+        agent: 'orchestrator',
+        status: 'success',
+        toolName: 'snapshot_rollback',
+        message: `PII masking is one-way in SQL, so GridPilot rolled back cleanly to immutable snapshot v${restored.version} (${restored.version === 0 ? 'unmasked original' : restored.label}) with 0 LLM calls.`,
+        timestamp: nowTime(),
+      })
+      dispatchOp({
+        type: 'addBannerAlert',
+        level: 'success',
+        text: `Rolled back to immutable snapshot v${restored.version} (${restored.version === 0 ? 'unmasked original' : restored.label}).`,
+      })
+    }
+    return true
+  }
+
+  if (isRedo) {
+    const nextSnap = await store.redo()
+    if (nextSnap) {
+      dispatchOp({
+        type: 'addAgentLog',
+        agent: 'orchestrator',
+        status: 'success',
+        toolName: 'snapshot_redo',
+        message: `Stepped forward to snapshot v${nextSnap.version} (${nextSnap.label}) with 0 LLM calls.`,
+        timestamp: nowTime(),
+      })
+    } else {
+      dispatchOp(
+        {
+          type: 'addAgentLog',
+          agent: 'orchestrator',
+          status: 'info',
+          toolName: 'snapshot_redo',
+          message: 'Already at the latest snapshot version — nothing to redo.',
+          timestamp: nowTime(),
+        },
+        { record: false },
+      )
+    }
+    return true
+  }
+
+  // General Undo / Revert / Restore Original
+  const restoreOriginal = /\boriginal\b|\bv0\b/i.test(lower)
+  const restored = restoreOriginal
+    ? await store.rollbackToSnapshotIndex(0)
+    : await store.undo()
+
+  if (restored) {
+    const refreshedProfile = await profileTable(
+      restored.tableName,
+      store.activeTableName,
+    )
+    useGridStore.getState().setTableProfile(restored.tableName, refreshedProfile)
+    dispatchOp({
+      type: 'addAgentLog',
+      agent: 'orchestrator',
+      status: 'success',
+      toolName: 'snapshot_undo',
+      message: `Rolled back cleanly to immutable snapshot v${restored.version} (${restored.label}) with 0 LLM calls.`,
+      timestamp: nowTime(),
+    })
+  } else {
+    dispatchOp(
+      {
+        type: 'addAgentLog',
+        agent: 'orchestrator',
+        status: 'info',
+        toolName: 'snapshot_undo',
+        message: 'Already at snapshot v0 (original import) — nothing further to undo.',
+        timestamp: nowTime(),
+      },
+      { record: false },
+    )
+  }
+  return true
+}
+
 export async function runUserInstruction(instruction: string): Promise<void> {
   const trimmed = instruction.trim()
   if (!trimmed) return
@@ -1487,8 +1632,12 @@ export async function runUserInstruction(instruction: string): Promise<void> {
   const store = useGridStore.getState()
   if (store.isRunning || store.isReplaying) return
 
-  // When a real local DuckDB-WASM table is active, check deterministic audit intents first, then SQL Architect
+  // When a real local DuckDB-WASM table is active, check rollback & deterministic audit intents first, then SQL Architect
   if (store.activeSourceMode === 'duckdb' && store.activeTableName) {
+    if (await handleNaturalLanguageRollback(trimmed)) {
+      return
+    }
+
     const sourceTableCount = store.loadedTables.filter(
       (t) => t.name !== 'reconciliation_audit',
     ).length

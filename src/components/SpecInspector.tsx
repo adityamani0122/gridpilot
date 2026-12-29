@@ -33,6 +33,8 @@ export function SpecInspector() {
   const specStatus = useGridStore((s) => s.specStatus)
   const specError = useGridStore((s) => s.specError)
   const a2aStatus = useGridStore((s) => s.a2aStatus)
+  const activeSourceMode = useGridStore((s) => s.activeSourceMode)
+  const activeTableName = useGridStore((s) => s.activeTableName)
 
   const [copied, setCopied] = useState(false)
 
@@ -55,11 +57,15 @@ export function SpecInspector() {
   }
 
   const handleTestPostMessage = () => {
+    const targetTable =
+      activeSourceMode === 'duckdb' && activeTableName
+        ? activeTableName
+        : 'stripe_vs_ledger_q4'
     window.postMessage(
       {
         type: 'GRIDPILOT_INVOKE',
         tool: 'profile_data',
-        args: { tableName: 'stripe_vs_ledger_q4', detectPii: true },
+        args: { tableName: targetTable, detectPii: true },
         requestId: `self-test-${Date.now()}`,
       },
       window.location.origin,
